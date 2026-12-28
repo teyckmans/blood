@@ -69,8 +69,27 @@ Without a limit all covered conditional branches are eligible.
 `mutations.html` and `mutations.json` distinguish killed, survived, uncovered, skipped, timeout,
 crash and error results. The score is killed divided by killed plus survived plus uncovered.
 Inspect incomplete outcomes and the limit before comparing scores. A survivor can also be
-equivalent for the tested inputs. The command keeps the baseline test verdict, with no minimum
-score imposed.
+equivalent for the tested inputs. The baseline test verdict is preserved. A configured
+minimum can also fail the run.
+
+## Project thresholds
+
+Place `blood.test.json` in the checkout root to measure and enforce minimum percentages
+on a plain `blood test` or a full native development run. For example,
+
+```json
+{"min_lines":91,"min_branches":91,"min_mutation":91,"mutation_timeout_ms":2000}
+```
+
+An omitted or zero minimum disables that gate. Use at least one positive integer minimum
+up to 100. A mutation minimum automatically requests the complete mutation sweep, including
+when `--coverage` is explicit. The optional timeout caps each mutant replay in milliseconds
+without extending the test timeout. Missing measurements, unreadable or malformed configuration,
+and scores below the minimum fail the run. Crash and timeout counts remain visible separately.
+
+Targets, filters, limited mutation runs, listing, replays, VM, release and sanitizer modes
+do not apply thresholds by default. Use `--enforce-coverage` to check a targeted native run
+against the project requirements, or `--no-coverage` to run the ordinary suite without gates.
 
 ## `pkg/verify`
 

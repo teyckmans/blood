@@ -135,5 +135,11 @@ priv fn k2_finish_coverage(mut r: K2Receipt, h: K2TestHost, dir: str) needs { st
         std.sys.IoError { .. } => { k2_notice(mut r, "coverage", "cannot write report to $dir"); return }
     }
     r.expect_notes.push(summary)
+    // Evaluate the baseline before publishing gate failures so all three scores are reported.
     if h.mutate { k2_run_mutations(mut r, h, dir) }
+    if h.requirements.min_lines > 0 || h.requirements.min_branches > 0 {
+        let totals = coverage_aggregate(mut points).totals
+        k2_gate(mut r, "lines", totals.lines_hit, totals.lines_found, h.requirements.min_lines)
+        k2_gate(mut r, "branches", totals.branches_hit, totals.branches_found, h.requirements.min_branches)
+    }
 }

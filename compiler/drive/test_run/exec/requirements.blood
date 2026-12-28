@@ -1,0 +1,45 @@
+/// Checkout-local requirements. Configuration cannot set output paths or run custom commands.
+namespace blood.drive;
+
+@derive(Copy, std.Json) @std.Json(deny_unknown_fields)
+pub struct CoverageRequirements {
+    min_lines: u64 = 0
+    min_branches: u64 = 0
+    min_mutation: u64 = 0
+    mutation_timeout_ms: u64 = 0
+}
+
+priv fn k2_configure_coverage(root: str, req: TestRequest) -> TestRequest needs { std.sys.Fs } fails { HostRefusal } {
+    let scoped = req.targets.len() > 0 || req.exact_targets.len() > 0 || req.filter.len() > 0 ||
+        req.tags.len() > 0 || req.skip_tags.len() > 0 || req.mutation_limit > 0
+    if req.no_coverage || (scoped && !req.enforce_coverage) || req.list || req.last || req.failed ||
+        req.update || req.trace || !(req.cases is .Default) || !(req.engine is .Native | .Auto) ||
+        req.release || req.guard.enabled() || req.sanitizer.is_enabled() { return req.clone() }
+    let path = if root == "" { "blood.test.json" } else { "$root/blood.test.json" }
+    let data = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound && !req.enforce_coverage { return req.clone() }
+            fail HostRefusal { text: "cannot read $path" }
+        }
+        std.Malformed { .. } => fail HostRefusal { text: "invalid UTF-8 in $path" }
+    }
+    let gates = std.json.decode<CoverageRequirements>(data) ?? fail HostRefusal { text: "invalid $path (expected min_lines, min_branches, min_mutation and optional mutation_timeout_ms)" }
+    if gates.min_lines > 100 || gates.min_branches > 100 || gates.min_mutation > 100 ||
+        gates.min_lines + gates.min_branches + gates.min_mutation == 0 || gates.mutation_timeout_ms > 86400000 {
+        fail HostRefusal { text: "$path requires a positive coverage threshold, percentages in 0..100 and timeout in 0..86400000 ms" }
+    }
+    let dir = if req.coverage_dir == "" { "coverage" } else { req.coverage_dir.clone() }
+    TestRequest { requirements: gates, coverage_dir: dir, mutate: req.mutate || gates.min_mutation > 0, engine: .Native, ..req.clone() }
+}
+
+priv fn k2_gate(mut r: K2Receipt, name: str, hit: u64, total: u64, minimum: u64) {
+    if minimum == 0 { return }
+    if total == 0 {
+        k2_notice(mut r, name, "no measurable $name for required $minimum%")
+        return
+    }
+    let ratio = coverage_percent(hit, total)
+    let detail = "$name $hit/$total ($ratio%), minimum $minimum%"
+    if ratio < minimum { k2_notice(mut r, name, detail) }
+    else { r.expect_notes.push("Passed $detail") }
+}

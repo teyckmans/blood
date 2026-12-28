@@ -74,7 +74,10 @@ priv fn k2_run_mutations(mut r: K2Receipt, h: K2TestHost, dir: str) needs { std.
                     k2_notice(mut r, "mutation", "cannot select native branch")
                     return
                 }
-                let obs = blood.runner.observe_selected_native(test_case.selected, h.policy, test_case.validated, .Binary(b.binary.clone()))
+                let selected = test_case.selected.clone()
+                let cap = h.requirements.mutation_timeout_ms
+                if cap > 0 && (selected.limit_ms == 0 || selected.limit_ms > cap) { selected.limit_ms = cap }
+                let obs = blood.runner.observe_selected_native(selected, h.policy, test_case.validated, .Binary(b.binary.clone()))
                 results[id].runs += 1
                 results[id].test_name = test_case.selected.name.clone()
                 // A normal run writes the sentinel. Any output here indicates that selection
@@ -85,6 +88,11 @@ priv fn k2_run_mutations(mut r: K2Receipt, h: K2TestHost, dir: str) needs { std.
                     return
                 }
                 results[id].status = k2_mutation_status(obs.stop)
+                results[id].timeout_ms = selected.limit_ms
+                if obs.stop is .Crash && obs.detail.starts_with("signal ") {
+                    let fields = obs.detail.split(":")
+                    results[id].signal = std.num.parse_u64(fields[0][7..fields[0].len()]) ?? 0u64
+                }
             }
         }
     }
@@ -92,4 +100,11 @@ priv fn k2_run_mutations(mut r: K2Receipt, h: K2TestHost, dir: str) needs { std.
         std.sys.IoError { .. } => { k2_notice(mut r, "mutation", "cannot write report to $dir"); return }
     }
     r.expect_notes.push(summary)
+    if h.requirements.min_mutation > 0 {
+        let report = mutation_report(mut results)
+        k2_gate(mut r, "mutation", report.score_numerator, report.score_denominator, h.requirements.min_mutation)
+        if report.totals.error > 0 || report.totals.skipped > 0 {
+            k2_notice(mut r, "mutation", "incomplete sweep due to errors or skipped candidates")
+        }
+    }
 }

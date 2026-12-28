@@ -75,7 +75,7 @@ pub const VERB_SPECS: [VerbSpec; 18] = [
     VerbSpec { kind: CommandVerb.Load, verb: "load", args_help: "[--stage-only] DIR", flags: "--stage-only", store_policy: StorePolicy.ReadOnly, stage: blood.drive_core.ProfileStage.Stage, identity: true },
     VerbSpec { kind: CommandVerb.Check, verb: "check", args_help: "[PATH|SYM...]", flags: "", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
     VerbSpec { kind: CommandVerb.Lint, verb: "lint", args_help: "[--fix [--dry-run]] [--dead [--entry NAME]...] [NAME|FILE...]", flags: "--fix --dry-run --dead --entry=+", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Check, identity: true },
-    VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N] [--coverage] [--mutate] [--coverage-dir DIR] [--mutation-limit N]", flags: "--coverage --coverage-dir= --mutate --mutation-limit= --all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
+    VerbSpec { kind: CommandVerb.Test, verb: "test", args_help: "[TARGET...] [-k TEXT]... [--exact] [--tag TAG]... [--skip-tag TAG]... [-x | --fail-fast] [--all-reaching] [--list] [--last] [--failed] [--dev | --release] [--guard[=underflow]] [--asan | --tsan | --ubsan] [--seed N | --seeds N|START:COUNT | --fuzz N|Ns | --replay TOKEN] [--trials N] [--shrink-probes N] [--engine vm|native] [--trace] [--timeout SEC|TEST=SEC]... [--show-output] [--update] [--slowest N] [--coverage] [--mutate] [--enforce-coverage | --no-coverage] [--coverage-dir DIR] [--mutation-limit N]", flags: "--enforce-coverage --no-coverage --coverage --coverage-dir= --mutate --mutation-limit= --all-reaching --timeout=+ -k=+ --exact --tag=+ --skip-tag=+ -x --fail-fast --show-output --update --list --last --failed --dev --release --guard? --asan --tsan --ubsan --trace --seed= --seeds= --fuzz= --engine= --replay= --slowest= --trials= --shrink-probes=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Bench, verb: "bench", args_help: "[-k SUBSTR] [--samples N] [--warmup-ms MS] [--min-ms MS] [--hw] [--compare REF] [--save PATH|NAME] [--sums TSV] [--twin NAME] [FILE|DIR|NAME...]", flags: "-k= --samples= --warmup-ms= --min-ms= --hw --save= --compare= --sums= --twin=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.TestRun, identity: true },
     VerbSpec { kind: CommandVerb.Show, verb: "show", args_help: "[--sig [--docs] | --docs | --callers [--kind calls|types|traits|impls|all] | --expanded] [--all] SYM...", flags: "--sig --docs --callers --expanded --all --kind=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.StoreCommit, identity: false },
     VerbSpec { kind: CommandVerb.Build, verb: "build", args_help: "[ENTRY] [-o OUT] [--dev | --release] [--emit exe|dylib|cdylib|staticlib|ir] [--opt 0|1|2|3|s|z] [--lto off|thin|full] [--pgo off|generate[=DIR]|use=PATH] [--asan | --tsan | --ubsan] [--symbols] [--emit-header PATH] [--rt-prefix NAME] [--state-type TYPE] [--target TRIPLE]", flags: "--dev --release --emit= --opt= --lto= --pgo= --asan --tsan --ubsan --symbols --emit-header= --rt-prefix= --state-type= -o= --target=", hidden_flags: "--strip-blame --no-fallback --export-rt --dylib --cdylib --staticlib --emit-ir --std-store=", store_policy: StorePolicy.SyncWorkspace, stage: blood.drive_core.ProfileStage.Emit, identity: true },
@@ -1182,6 +1182,7 @@ pub fn verb_help(word: str) -> str {
     if sp.args_help != "" { out.push(" ${sp.args_help}") }
     out.push("\n")
     if word == "test" {
+        out.push("Full native test runs apply blood.test.json thresholds by default. --enforce-coverage also gates a filtered run. --no-coverage skips project thresholds.\n")
         out.push("--coverage runs native tests and writes coverage.json, lcov.info and index.html to --coverage-dir DIR (default coverage). --mutate also inverts each covered conditional branch in isolation. --mutation-limit N bounds the number of mutants.\n")
         out.push("Fuzz (--fuzz) uses candidates (50) or seconds (30s) per target. --dev is the default; --release (-O3) combines freely with --guard[=underflow] or one of --asan/--tsan/--ubsan (not both). Trace one test, one seed or one replay on the VM.\n")
         out.push("env: BLOOD_TEST_TIMEOUT_MS=MS (default timeout), BLOOD_TEST_VM=1 (VM lane for pure tests), BLOOD_TEST_CC=clang|libllvm, BLOOD_TEST_COHORT=0|1 (disable/force cohorting), BLOOD_TEST_ALL_REACHING=1 (same as --all-reaching), BLOOD_TEST_PROFILE=1 (phase timings), BLOOD_NO_VERDICT_CACHE=1 (bypass cached verdicts)\n")
@@ -1716,6 +1717,9 @@ pub struct K2ExactTarget {
 }
 
 pub struct TestRequest {
+    enforce_coverage: bool = false
+    no_coverage: bool = false
+    requirements: CoverageRequirements = CoverageRequirements {}
     coverage_dir: str = ""
     mutate: bool = false
     mutation_limit: u64 = 0
@@ -2173,7 +2177,15 @@ fn test_request(verb: str, split: SplitFlags) -> TestRequest fails { CliError } 
     }
     let eff_engine = blood.runner.effective_test_engine(engine, eff_release, eff_guard, sanitizer)
     let mutate = split.switches.contains("--mutate")
-    let instrument = mutate || split.switches.contains("--coverage")
+    let enforce_coverage = split.switches.contains("--enforce-coverage")
+    let no_coverage = split.switches.contains("--no-coverage")
+    let instrument = enforce_coverage || mutate || split.switches.contains("--coverage")
+    if no_coverage && instrument {
+        fail CliError.BadOperand { verb: verb.clone(), arg: "--no-coverage", want: "no other instrumentation flags", refusal: true }
+    }
+    if enforce_coverage && split.values.contains("--mutation-limit") {
+        fail CliError.BadOperand { verb: verb.clone(), arg: "--mutation-limit", want: "a complete sweep when enforcing thresholds", refusal: true }
+    }
     let coverage_dir = if instrument { split.values.lookup("--coverage-dir") ?? "coverage" } else { "" }
     if (!instrument && split.values.contains("--coverage-dir")) || (instrument && coverage_dir == "") {
         fail CliError.BadOperand { verb: verb.clone(), arg: "--coverage-dir", want: "a nonempty directory with --coverage or --mutate", refusal: true }
@@ -2210,7 +2222,7 @@ fn test_request(verb: str, split: SplitFlags) -> TestRequest fails { CliError } 
         eff_engine = .Vm
     }
     TestRequest {
-        coverage_dir, mutate, mutation_limit,
+        coverage_dir, mutate, mutation_limit, enforce_coverage, no_coverage,
         targets, filter, exact, tags, skip_tags, fail_fast, cases, engine: eff_engine, release: eff_release, guard: eff_guard, sanitizer,
         list, last, failed, trace, show_output, update, slowest, trials, shrink_probes, all_reaching,
         timeout,

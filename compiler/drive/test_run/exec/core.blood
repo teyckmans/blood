@@ -248,6 +248,7 @@ fn k2_default_pass(c: K2Choice, o: blood.runner.TestObservation) -> bool {
 }
 
 struct K2TestHost {
+    requirements: CoverageRequirements = CoverageRequirements {}
     coverage: bool = false
     mutate: bool = false
     mutation_limit: u64 = 0

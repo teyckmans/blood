@@ -1,0 +1,41 @@
+namespace blood.drive;
+
+test "project thresholds configure full runs, preserve filters and can be enforced explicitly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let empty = TestRequest {}
+        assert k2_configure_coverage("/app", empty)?.coverage_dir == ""
+        assert (try k2_configure_coverage("/app", TestRequest { enforce_coverage: true })).is_err()
+        std.sys.Fs.write("/app/blood.test.json", std.bytes.of_str(r#"{"min_lines":91,"min_branches":92,"min_mutation":93,"mutation_timeout_ms":2000}"#))?
+        let req = k2_configure_coverage("/app", empty)?
+        assert req.mutate && req.coverage_dir == "coverage" && req.engine is .Native
+        assert req.requirements.min_mutation == 93 && req.requirements.mutation_timeout_ms == 2000
+        assert !k2_direct_request(req) && !k2_verdict_request(req)
+        let scoped = TestRequest { filter: ["read"] }
+        assert !k2_configure_coverage("/app", scoped)?.mutate
+        assert !k2_configure_coverage("/app", TestRequest { no_coverage: true })?.mutate
+        assert !k2_configure_coverage("/app", TestRequest { list: true })?.mutate
+        let armed = k2_configure_coverage("/app", TestRequest { enforce_coverage: true, coverage_dir: "report", ..scoped })?
+        assert armed.mutate && armed.coverage_dir == "report"
+        std.sys.Fs.write("/app/blood.test.json", std.bytes.of_str(r#"{"min_lines":85}"#))?
+        let lines = k2_configure_coverage("/app", empty)?
+        assert !lines.mutate && lines.requirements.min_lines == 85
+        for bad in ["{}", "null", "{", "{\"min_lines\":101}", "{\"min_mutation\":-1}", "{\"min_lines\":1,\"typo\":50}"] {
+            std.sys.Fs.write("/app/blood.test.json", std.bytes.of_str(bad))?
+            assert (try k2_configure_coverage("/app", empty)).is_err()
+        }
+    }
+}
+
+test "coverage gates use inclusive integer percentages and fail closed on missing measurements" {
+    let r = K2Receipt {}
+    k2_gate(mut r, "lines", 91, 100, 91)
+    k2_gate(mut r, "branches", 0, 0, 0)
+    assert r.refusals.is_empty() && r.expect_notes.len() == 1
+    k2_gate(mut r, "branches", 909, 1000, 91)
+    k2_gate(mut r, "mutation", 0, 0, 91)
+    assert r.refusals.len() == 2 && r.refusals[0].why.contains("minimum 91%")
+    assert !k2_reduce(move r).ok
+    assert (try parse_args(["test","--no-coverage","--coverage"], "db", .Compact)).is_err()
+    assert (try parse_args(["test","--mutate","--mutation-limit","1","--enforce-coverage"], "db", .Compact)).is_err()
+}

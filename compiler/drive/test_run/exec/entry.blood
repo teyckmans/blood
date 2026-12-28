@@ -626,7 +626,7 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
     let limits = blood.runner.TimeoutConfig.from_env()
     let verdicts = k2_verdicts_for(inv, req, identity, k2_run_library(lib), target, policy, direct)
     let h = K2TestHost {
-        coverage: req.coverage_dir != "", mutate: req.mutate, mutation_limit: req.mutation_limit,
+        requirements: req.requirements, coverage: req.coverage_dir != "", mutate: req.mutate, mutation_limit: req.mutation_limit,
         db: inv.db.clone(), root: root.clone(), dir: dir.clone(), target, direct,
         identity: identity.clone(), policy, limits, sites,
         program: .Some(program), lib: .Some(lib.clone()), sealed_files,
@@ -683,6 +683,8 @@ pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIden
         let (lib, root) = qv2_library(mut disk, run_inv, identity.image, mut prof)?
         provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
             let cwd = blood.drive_core.call_cwd() ?? "."
+            run_req = k2_configure_coverage(root, run_req)?
+            run_inv = CliInvocation { cmd: .Test { req: run_req.clone() }, ..run_inv.clone() }
             // Non-empty `exact_targets` already bypasses whole-run/list caches (`k2_run_request` /
             // `k2_list_request`), so when saved replay tokens exist we enter checkout execution
             // directly with per-pick replay witnesses.
