@@ -10,7 +10,7 @@ on:
         default: false
 permissions:
   contents: read
-concurrency: blood-toolchain
+concurrency: blood-toolchain-${{ inputs.bootstrap && 'bootstrap' || 'stable' }}
 env:
   FORK: teyckmans/blood
   BRANCH: tessera-native-coverage
@@ -72,7 +72,7 @@ jobs:
       matrix:
         include:
           - {runner: ubuntu-24.04, platform: linux-x86_64, key: linux}
-          - {runner: macos-26, platform: macos-arm64, key: macos}
+          - {runner: macos-15, platform: macos-arm64, key: macos}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
@@ -166,5 +166,5 @@ jobs:
           VERSION: ${{ needs.select.outputs.version }}
           SHA: ${{ needs.select.outputs.sha }}
         run: |
-          sha256sum *.tar.gz image.txt > SHA256SUMS
-          gh release create "native-$VERSION" -R "$FORK" --target "$SHA" --title "Blood $VERSION with native coverage and mutation testing" --notes "Built from $SHA. Load linux-amd64.docker.tar.gz with docker load or pull $(cat image.txt). Native kits include the compiler, sealed standard library and licenses." *.tar.gz SHA256SUMS image.txt
+          sha256sum -- *.tar.gz image.txt > SHA256SUMS
+          gh release create "native-$VERSION" -R "$FORK" --target "$SHA" --title "Blood $VERSION with native coverage and mutation testing" --notes "Built from $SHA. Load linux-amd64.docker.tar.gz with docker load or pull $(cat image.txt). Native kits include the compiler, sealed standard library and licenses." ./*.tar.gz SHA256SUMS image.txt
