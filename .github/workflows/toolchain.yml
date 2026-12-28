@@ -1,0 +1,170 @@
+name: Publish Blood toolchain
+on:
+  schedule:
+    - cron: '21 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      bootstrap:
+        description: Build the original 0.0.20 fork before the first upstream merge
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency: blood-toolchain
+env:
+  FORK: teyckmans/blood
+  BRANCH: tessera-native-coverage
+jobs:
+  mirror:
+    if: github.repository == 'teyckmans/blood' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Merge upstream development history without resetting fork commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$FORK/merge-upstream" -f branch=dev
+  select:
+    if: github.repository == 'teyckmans/blood' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      sha: ${{ steps.pick.outputs.sha }}
+      linux: ${{ steps.pick.outputs.linux }}
+      macos: ${{ steps.pick.outputs.macos }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOOTSTRAP: ${{ inputs.bootstrap }}
+        run: |
+          path=latest
+          if [[ "$BOOTSTRAP" == true ]]; then path=tags/v0.0.20; fi
+          gh api "repos/anomalyco/blood/releases/$path" > release.json
+          version=$(jq -er 'select(.draft==false and .prerelease==false) | .tag_name' release.json)
+          [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "native-$version" -R "$FORK" --json isDraft --jq '.isDraft' | grep -qx false; then exit 0; fi
+          for pair in linux:linux-x86_64 macos:macos-arm64; do
+            name="blood-${version#v}-${pair#*:}.tar.gz"
+            hash=$(jq -er --arg name "$name" '.assets[] | select(.name==$name) | .digest' release.json)
+            [[ "$hash" =~ ^sha256:[a-f0-9]{64}$ ]]
+            echo "${pair%:*}=${hash#*:}" >> "$GITHUB_OUTPUT"
+          done
+          if [[ "$BOOTSTRAP" == true ]]; then
+            sha=a963337c0d52c3b4281e9ad5d40004468ccb7e6a
+          else
+            target=$(gh api "repos/anomalyco/blood/commits/$version" --jq .sha)
+            [[ "$target" =~ ^[0-9a-f]{40}$ ]]
+            # A conflict fails this run. Never discard changes to coverage or mutation testing.
+            gh api "repos/$FORK/merges" -f base="$BRANCH" -f head="$target"
+            sha=$(gh api "repos/$FORK/commits/$BRANCH" --jq .sha)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+  build:
+    needs: select
+    if: needs.select.outputs.version != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, platform: linux-x86_64, key: linux}
+          - {runner: macos-26, platform: macos-arm64, key: macos}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      VERSION: ${{ needs.select.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+      HASH: ${{ needs.select.outputs[matrix.key] }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.select.outputs.sha }}
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        uses: ./.github/actions/install-clang-23
+        with:
+          packages: clang-23 lld-23 libclang-rt-23-dev
+      - name: Bootstrap once and seal the standard library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p seed kit/bin kit/blood
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/$VERSION/blood-${VERSION#v}-$PLATFORM.tar.gz" -o seed.tgz
+          echo "$HASH  seed.tgz" | shasum -a 256 -c -
+          tar -xzf seed.tgz -C seed
+          export PATH="$RUNNER_TEMP/seed:$PATH"
+          cd "$GITHUB_WORKSPACE"
+          kit="$RUNNER_TEMP/kit"
+          blood build --dev blood.drive.main -o "$kit/bin/blood"
+          "$kit/bin/blood" build --std-store "$kit/std-store"
+          cp LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt "$kit/blood/"
+          cd "$RUNNER_TEMP"
+          export BLOOD_STD_STORE="$kit/std-store"
+          "$kit/bin/blood" --version | grep -F "${VERSION#v}"
+          "$kit/bin/blood" test --help 2>&1 | grep -- '--mutate'
+          tar -czf "$GITHUB_WORKSPACE/$PLATFORM.tar.gz" -C kit bin blood std-store
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ matrix.platform }}.tar.gz
+          retention-days: 3
+  image:
+    needs: [select, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.select.outputs.version }}
+      SHA: ${{ needs.select.outputs.sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/toolchain
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: linux-x86_64
+      - run: |
+          mkdir kit
+          tar -xzf linux-x86_64.tar.gz -C kit
+          image="ghcr.io/$FORK:native-$VERSION"
+          docker build --label "org.opencontainers.image.source=https://github.com/$FORK" --label "org.opencontainers.image.revision=$SHA" -f .github/toolchain/Dockerfile -t "$image" kit
+          docker run --rm "$image" blood test --help 2>&1 | grep -- '--mutate'
+          docker save "$image" | gzip -1 > linux-amd64.docker.tar.gz
+      - name: Push to Container Registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "ghcr.io/$FORK:native-$VERSION"
+          docker inspect "ghcr.io/$FORK:native-$VERSION" --format '{{index .RepoDigests 0}}' > image.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: docker
+          path: |
+            linux-amd64.docker.tar.gz
+            image.txt
+          retention-days: 3
+  publish:
+    needs: [select, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.select.outputs.version }}
+          SHA: ${{ needs.select.outputs.sha }}
+        run: |
+          sha256sum *.tar.gz image.txt > SHA256SUMS
+          gh release create "native-$VERSION" -R "$FORK" --target "$SHA" --title "Blood $VERSION with native coverage and mutation testing" --notes "Built from $SHA. Load linux-amd64.docker.tar.gz with docker load or pull $(cat image.txt). Native kits include the compiler, sealed standard library and licenses." *.tar.gz SHA256SUMS image.txt
