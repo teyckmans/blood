@@ -18,8 +18,29 @@ pub struct SourceLineCol { line: u32, col: u32 }
 /// `file` and `expr_locs`, and a line-table build (`locate_line_tables`) names every row from them.
 /// `dir` is the absolute directory `file` is relative to, which a `LocateMode.Lines` compile unit
 /// states as its `DW_AT_comp_dir`; it stays empty wherever no debugger opens the source.
-@derive(Eq, bind.Pack)
-pub struct UnitSource { file: str, name: str, line: u32 = 0, expr_locs: Vec<SourceLineCol> = [], dir: str = "" }
+@derive(Eq)
+pub struct UnitSource { file: str, name: str, line: u32 = 0, expr_locs: Vec<SourceLineCol> = [], dir: str = "", coverage_base: Option<u64> = Option.None }
+/// Source metadata is stored in sealed libraries. Coverage placement belongs only to a native
+/// emission and is deliberately absent from this wire format; emission keys hash it separately.
+impl bind.Pack for UnitSource {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.file, mut out)
+        bind.Pack.pack(x.name, mut out)
+        bind.Pack.pack(x.line, mut out)
+        bind.Pack.pack(x.expr_locs, mut out)
+        bind.Pack.pack(x.dir, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> UnitSource fails { Malformed } {
+        bind.enter(mut r)?
+        defer bind.leave(mut r)
+        let file: str = bind.Pack.unpack(bytes, mut r)?
+        let name: str = bind.Pack.unpack(bytes, mut r)?
+        let line: u32 = bind.Pack.unpack(bytes, mut r)?
+        let expr_locs: Vec<SourceLineCol> = bind.Pack.unpack(bytes, mut r)?
+        let dir: str = bind.Pack.unpack(bytes, mut r)?
+        UnitSource { file, name, line, expr_locs, dir }
+    }
+}
 /// Normalize a repo-relative path for `!DIFile(filename: ..., directory: "")` and located trap
 /// sites: forward slashes, absolute prefixes stripped to basename, and no leading `./`/`../`.
 /// LLVM IR string escaping (`\XX`) is applied at the emission boundary ([[compiler.line_file_node]],

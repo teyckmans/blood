@@ -185,8 +185,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
-    let mem: str = fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage)
-    let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let mem: str = if coverage_enabled(run.source) { "" } else { fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage) }
+    let decl_attrs: str = if steps is StepCount.Off && !coverage_enabled(run.source) { run.decl_attrs.clone() } else { "" }
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
     let strip_blame = e.md.mode is LocateMode.Strip
@@ -231,15 +231,15 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     slice_len_assumes(mut e.out, mut run.state, c.abi, e.memo.abi.ptr)
     let cscan = bounded_loop_counters_full(f, m, ops, blocks, c.with_cap_defs)
     let wide_muls = plan_wide_muls(f, m, c.ownership, ops, run.state.frame, homes.slots)
-    let loop_idioms = plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds)
-    let cow_hoists = plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, run.state.union_fn_caps.len() != 0u64)
+    let loop_idioms = if coverage_enabled(run.source) { Vec.new<LoopIdiom>() } else { plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds) }
+    let cow_hoists = if coverage_enabled(run.source) { Vec.new<CowHoist>() } else { plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, run.state.union_fn_caps.len() != 0u64) }
     let has_loop_pre = loop_idioms.len() != 0u64 || cow_hoists.len() != 0u64
     let tre_gates = TreGates {
         steps,
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: homes.lifetimes.len() != 0u64,
-        has_loop_idioms: has_loop_pre,
+        has_loop_idioms: has_loop_pre || coverage_enabled(run.source),
         has_buf_pushes: homes.buf_pushes.len() != 0u64,
         has_divisions: run.state.divisions.len() != 0u64,
     }
@@ -274,6 +274,10 @@ priv fn push_lifetimes(mut out: str, fe: FnEmitter, marks: Vec<LifetimeMark>, mu
 /// The walk reads the function's facts in place (`run.ctx`, `run.ops`, `run.scan`) beside the one
 /// emitter it writes (`run.state`), so no block, op list or ownership row is copied.
 pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
+    let covered = coverage_enabled(run.source)
+    let coverage_base: u64 = match run.source { Option.Some(s) => s.coverage_base ?? 0, Option.None => 0 }
+    let coverage = if covered { match run.source { Option.Some(s) => coverage_points(run.ctx.f, s), Option.None => Vec.new<NativeCoveragePoint>() } } else { Vec.new<NativeCoveragePoint>() }
+    let coverage_cursor: u64 = 0
     let next: u64 = 0
     let marker: u64 = 0
     let buf_cursor: u64 = 0
@@ -294,7 +298,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: run.flow.lifetimes.len() != 0u64,
-        has_loop_idioms: has_loop_pre,
+        has_loop_idioms: has_loop_pre || covered,
         has_buf_pushes: run.flow.buf_pushes.len() != 0u64,
         has_divisions: run.state.divisions.len() != 0u64,
     }
@@ -304,9 +308,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let cm = coerced_merge_plan(run, ret)
     let steps_on = !(run.state.steps is StepCount.Off)
     let batch_steps = steps_on && run.state.monotonic_contracts
-    let tail_fail_disabled = tre.active || has_loop_pre || steps_on || batch_steps || run.flow.buf_pushes.len() > 0u64
+    let tail_fail_disabled = covered || tre.active || has_loop_pre || steps_on || batch_steps || run.flow.buf_pushes.len() > 0u64
     let tail_fail = plan_tail_fail_calls(m, mut e.memo.abi, run.ctx, run.ops, ret, tail_fail_disabled)
-    let jt_gate = if tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active { JtGate.Off } else { JtGate.Enabled }
+    let jt_gate = if covered || tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active { JtGate.Off } else { JtGate.Enabled }
     let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.latch, jt_gate)
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
     let dbg_on = e.md.debug; let last_line: u64 = 18446744073709551615u64; let last_col: u64 = 18446744073709551615u64; let last_loc: u64 = 0
@@ -342,6 +346,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         let tail_jumped = for j in 0..run.ctx.f.blocks[b].insts.len() {
             let origin = run.ctx.f.blocks[b].insts[j].origin
             if dbg_on { let (ln, col) = profile_origin_loc(run.source, origin); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
+            if covered { coverage_line(mut e.out, mut run.state, coverage_base, coverage, mut coverage_cursor, id, j) }
             if tre.active && b == tre.block_idx && j == tre.call_inst_j {
                 emit_tre_latch(mut e.out, mut run.state, tre, e.memo.abi.ptr)
                 next = bstart + run.ctx.f.blocks[b].insts.len()
@@ -433,6 +438,10 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         if active_buf is Option.Some { fail BodyGap { reason: "uncommitted DestBuf reservation at end of block" } }
         run.state.at = Option<InstPosition>.None
         if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
+        if covered {
+            coverage_line(mut e.out, mut run.state, coverage_base, coverage, mut coverage_cursor, id, run.ctx.f.blocks[b].insts.len())
+            coverage_branch(mut e.out, mut run.state, coverage_base, coverage, mut coverage_cursor, run.ctx.f.blocks[b])
+        }
         if batch_steps {
             step_charge_n(mut e.out, mut run.state, pending_steps + 1u64, term_origin(run.ctx.f.blocks[b].term))
         } else if steps_on { step_charge(mut e.out, mut run.state, term_origin(run.ctx.f.blocks[b].term)) }

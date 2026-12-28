@@ -1,0 +1,76 @@
+namespace blood.drive;
+
+test "coverage selects the LLVM path with fresh observations and rejects incompatible runs" {
+    let a = parse_args(["test", "--coverage", "-k", "example"], "db", .Compact)?
+    let .Test { req } = a.cmd else { assert false; return }
+    assert req.engine is .Native && req.coverage_dir == "coverage" && !req.mutate
+    assert !k2_direct_request(req) && !k2_verdict_request(req)
+    let b = parse_args(["test", "--mutate", "--coverage-dir", "result", "--mutation-limit", "42"], "db", .Compact)?
+    assert b.cmd is .Test { req: TestRequest { mutate: true, coverage_dir: "result", mutation_limit: 42, .. } }
+    let invalid: Vec<Vec<str>> = [
+        ["test", "--coverage", "--list"],
+        ["test", "--coverage", "--engine", "vm"],
+        ["test", "--mutate", "--release"],
+        ["test", "--mutate", "--mutation-limit", "0"],
+        ["test", "--coverage-dir", "result"],
+        ["test", "--coverage", "--mutation-limit", "2"]
+    ]
+    for args in invalid {
+        assert (try parse_args(args, "db", .Compact)).is_err()
+    }
+}
+
+test "coverage joins sparse seed runs and rejects partial or invalid data" {
+    let .Some(hits) = k2_counter_hits("1 2\nend\n0 4\n1 8\nend\n", 2) else { assert false; return }
+    assert hits.len() == 3 && hits[0] == (1u64, 2u64) && hits[2] == (1u64, 8u64)
+    assert k2_counter_hits("1 2\n", 2) is .None
+    assert k2_counter_hits("2 2\nend\n", 2) is .None
+    assert k2_counter_hits("0 invalid\nend\n", 2) is .None
+    assert k2_counter_hits("end\n", 0) is .Some(empty) && empty.len() == 0
+}
+
+test "mutation scores never treat infrastructure failures as killed mutants" {
+    assert k2_mutation_status(.Complete) == "survived"
+    assert k2_mutation_status(.Failed) == "killed"
+    assert k2_mutation_status(.Timeout) == "timeout"
+    assert k2_mutation_status(.Crash) == "crash"
+    assert k2_mutation_status(.Gap) == "error"
+    assert k2_mutation_status(.Drift) == "error"
+}
+
+test "coverage does not instrument the dependency mount or test sources" {
+    assert !k2_coverage_member(".blood/pkgs/abc/http.blood", [])
+    assert !k2_coverage_member("src/http_tests.blood", [])
+    assert k2_coverage_member("src/http.blood", [])
+}
+
+test "coverage e2e: fresh native counters and a killed and surviving branch inversion" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = blood.drive_core.scratch_work_dir("coverage-e2e")?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, identity, mounted) = drive_stage_std(dir)?
+        tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        tgt_app(dir, [
+            ("src/app.blood", "namespace app\nfn classify(x: i64) -> i64 {\n    if x > 0 {\n        return 2\n    }\n    return 3\n}\nfn adjust(x: i64) -> i64 {\n    if x > 0 {\n        return 7\n    }\n    return 8\n}\n"),
+            ("src/app_tests.blood", "namespace app\ntest \"exact\" { assert classify(3) == 2 }\ntest \"weak\" { assert adjust(1) > 0 }\n"),
+        ])?
+        let dest = "$dir/report"
+        let inv = parse_args(["test", "--mutate", "--coverage-dir", dest.clone()], "$dir/db", .Compact)?
+        let .Test { req } = inv.cmd else { assert false; return }
+        let disk = blood.drive_core.system_disk()
+        let prof = blood.drive_core.RunProfile.off()
+        let receipt = k2_test_checkout_with_fs(mut disk, inv, req, dir, dir, mut lib, identity, mut prof, .None, true)?
+        if !receipt.ok { std.os.eprint(k2_render(receipt, .Compact).text)? }
+        assert receipt.ok && receipt.executed == 2
+        let coverage = std.sys.Fs.read_text("$dest/coverage.json") ?? ""
+        assert coverage.contains("\"lines_found\":6,\"lines_hit\":4")
+        assert coverage.contains("\"branches_found\":4,\"branches_hit\":2")
+        assert !coverage.contains("app_tests.blood")
+        assert std.sys.Fs.read_text("$dest/lcov.info")?.contains("DA:6,0")
+        assert std.sys.Fs.read_text("$dest/index.html")?.contains("src/app.blood")
+        let mutations = std.sys.Fs.read_text("$dest/mutations.json") ?? ""
+        assert mutations.contains("\"status\":\"killed\",\"test_name\":\"app.exact\"")
+        assert mutations.contains("\"status\":\"survived\",\"test_name\":\"app.weak\"")
+        assert std.sys.Fs.read_text("$dest/mutations.html")?.contains("app.adjust")
+    }
+}

@@ -263,7 +263,7 @@ priv fn k2_witness_finish_attempt(mut h: K2TestHost, id: blood_core.DefId, name:
 /// Whether this K2 run may scan `test-witnesses` at all: never on listings, `--update`, frozen
 /// runs, non-system stores, traces, or sources outside `Default`/`Search`.
 priv fn k2_should_scan_witnesses(req: TestRequest, h: K2TestHost) -> bool {
-    !req.list && !req.update && !h.frozen && h.system_fs && h.db != "" && !h.policy.trace && (h.policy.source is .Default | .Search)
+    !h.coverage && !req.list && !req.update && !h.frozen && h.system_fs && h.db != "" && !h.policy.trace && (h.policy.source is .Default | .Search)
 }
 
 /// Whether a witness replay for `id` must bypass cached `k2-verdicts` passes, and how.
@@ -469,7 +469,7 @@ fn k2_prepare_choice_cohort(
             }
         }
     }
-    if from_cohort && scratch_c is .None && replay_witness is .None && replay_key is .None && !(bypass is .SkipAll) && k2_batch_eligible(t, cut, h.policy, exec) {
+    if !h.coverage && from_cohort && scratch_c is .None && replay_witness is .None && replay_key is .None && !(bypass is .SkipAll) && k2_batch_eligible(t, cut, h.policy, exec) {
         queued.push(K2QueuedNative { choice_idx: env.choice_idx, source: env.prod, test_id: env.hit.id, path: env.path.to_owned(), exec, t, remembered })
         return true
     }
@@ -1837,6 +1837,7 @@ fn k2_run_selected_with(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
     }
     if valid {
         k2_execute(mut disk, owner, selection, selection.query.clone(), mut h, mut r, mut prof, mut phase)
+        if h.coverage { k2_finish_coverage(mut r, h, req.coverage_dir) }
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         if !r.listing && blood.runner.selected_run_blocker(mut disk, h.db) is .Some(why) {
             k2_notice(mut r, "execution", why)

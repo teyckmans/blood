@@ -201,6 +201,12 @@ pub fn unit_emitter_id_profile(base: UnitEmitterId) -> UnitEmitterId {
     UnitEmitterId { binary_hash: base.binary_hash, tool_flags: flags }
 }
 
+/// Native counter writes invalidate the effect contracts and object cache of every caller.
+pub fn unit_emitter_id_coverage(base: UnitEmitterId) -> UnitEmitterId {
+    if base.tool_flags.contains(";coverage=1") { base.clone() }
+    else { UnitEmitterId { binary_hash: base.binary_hash, tool_flags: "${base.tool_flags};coverage=1" } }
+}
+
 /// Isolate sanitized shard/unit keys from unsanitized builds and across sanitizers.
 /// Returns `base` unchanged for `Sanitizer.None`, replaces any prior `;`-delimited
 /// `sanitizer=...` segment when switching modes, and is idempotent.

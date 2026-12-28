@@ -323,14 +323,38 @@ priv fn emit_pack_unit_source(
     if has_sources {
         match sources.get_view(fu.id) {
             Option.Some(src) => {
-                buf.push(1u8)
+                // Instrumentation belongs to the emitted object, never to the sealed source map.
+                if src.coverage_base is .Some(base) {
+                    buf.push(2u8)
+                    bind.Pack.pack(base, mut buf.items)
+                } else { buf.push(1u8) }
                 bind.Pack.pack(src, mut buf.items)
             }
             Option.None => buf.push(0u8)
         }
     } else {
-        bind.Pack.pack(fu.source, mut buf.items)
+        match fu.source {
+            Option.Some(src) => {
+                if src.coverage_base is Option.Some(base) {
+                    buf.push(2u8)
+                    bind.Pack.pack(base, mut buf.items)
+                } else { buf.push(1u8) }
+                bind.Pack.pack(src, mut buf.items)
+            }
+            Option.None => buf.push(0u8)
+        }
     }
+}
+
+/// Native counters change callee side effects across the whole executable, including callers
+/// without source points. Keep every object identity separate and carry that fact to workers.
+priv fn emit_coverage_emitter(emitter: compiler.UnitEmitterId) -> bool {
+    emitter.tool_flags.contains(";coverage=1")
+}
+
+priv fn emit_with_coverage_identity(emitter: compiler.UnitEmitterId, sources: Map<blood.link.UnitId, compiler.UnitSource>) -> compiler.UnitEmitterId {
+    let active = for source in sources.values_view() { if source.coverage_base is Option.Some { break true } } else { false }
+    if active { compiler.unit_emitter_id_coverage(emitter) } else { emitter.clone() }
 }
 
 priv fn emit_attach_leaf_pool_all(mut rlp: ReleaseLeafPlan, sources: Map<blood.link.UnitId, compiler.UnitSource>) {
@@ -509,7 +533,7 @@ pub fn emit_with_sources_for_build_archived(
     let t_probe = std.rt.monotonic_ns()
     let const_trap_none = prog.const_trap is blood.query.ConstTrap.None
     let cc = cc_identity_from_digest(emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
-    let eff_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+    let eff_emitter = emit_with_coverage_identity(compiler.unit_emitter_id_sanitizer(emitter, sanitizer), sources)
     let objs_fd: std.os.DirFd = emit_ensure_real_dir(objs_dir)?
     defer std.os.DirFd.close_quiet(move objs_fd)
     let t_scan = std.rt.monotonic_ns()
@@ -524,7 +548,7 @@ pub fn emit_with_sources_for_build_archived(
         Option.Some(aref) => std_archive_try_apply_with_sources(mut plan, mut inp, aref, purpose, kind, const_trap_none, cc, sources)
         Option.None => Option<str>.None
     }
-    if purpose is blood.drive_core.EmitPurpose.Release {
+    if purpose is blood.drive_core.EmitPurpose.Release && !emit_coverage_emitter(inp.table.emitter) {
         inp.leaf_plan = Option.Some { value: emit_direct_plan_release_leaves_cached(plan, mut inp)? }
     }
     inp.foreign_leaf_units = []

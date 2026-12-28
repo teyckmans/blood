@@ -237,7 +237,7 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
         }
         BirTerminator.Branch { cond, then_bb, else_bb, weights: _ } => {
             out.push("  br i1 ")
-            out.push(fe.frame.regs[cond.to_u64()])
+            out.push(if fe.coverage_condition.is_empty() { fe.frame.regs[cond.to_u64()] } else { fe.coverage_condition })
             out.push(", label ")
             push_term_target(mut out, ctx.targets, then_bb)
             out.push(", label ")

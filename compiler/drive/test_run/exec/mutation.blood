@@ -1,0 +1,95 @@
+/// Reuse each validated native dispatch after the entire baseline passes. A mutant can only
+/// change execution after its branch was reached, so other tests need no replay.
+namespace blood.drive;
+
+priv struct MutationTest {
+    selected: blood.runner.SelectedTest
+    validated: blood.runner.ValidatedNativeCase
+    selectors: Set<u64>
+}
+
+priv fn k2_mutation_binary(h: K2TestHost) -> str {
+    let stem = "mutation-${h.batches.len()}"
+    "${h.dir}/${blood.drive_core.runner_bin_name(stem, h.target)}"
+}
+
+priv fn k2_mutation_test(index: Vec<u64>, hits: Vec<(u64, u64)>, t: blood.runner.SelectedTest, validated: blood.runner.ValidatedNativeCase) -> MutationTest {
+    let selectors = Set.new<u64>()
+    for (slot, _) in hits {
+        if index[slot] != 0 { let _ = selectors.insert(index[slot]) }
+    }
+    MutationTest { selected: t.clone(), validated, selectors }
+}
+
+priv fn k2_mutation_status(stop: blood.runner.TestStop) -> str {
+    match stop {
+        .Failed => "killed"
+        .Complete => "survived"
+        .Crash => "crash"
+        .Timeout => "timeout"
+        .Gap | .Drift => "error"
+    }
+}
+
+priv fn k2_mutation_baseline(r: K2Receipt) -> bool {
+    if r.refusals.len() > 0 || r.choices.len() == 0 { return false }
+    for c in r.choices {
+        let .Some(obs) = c.observation else { return false }
+        if c.refusal is .Some || !(obs.stop is .Complete) || obs.ran != c.cases || obs.ran == 0 { return false }
+    }
+    true
+}
+
+priv fn k2_run_mutations(mut r: K2Receipt, h: K2TestHost, dir: str) needs { std.sys.Fs, std.os.Libc } {
+    if !k2_mutation_baseline(r) {
+        k2_notice(mut r, "mutation", "a complete passing baseline is required")
+        return
+    }
+    let results: Vec<MutationResult> = []
+    let ids = Map.new<(str, u64, str), u64>()
+    let started: u64 = 0
+    for b in h.batches {
+        if b.runs == 0 { continue }
+        for slot in 0..b.selectors.len() {
+            let selector = b.selectors[slot]
+            if selector != slot + 1 { continue }
+            let p = b.points[slot]
+            let key = (p.file.clone(), p.line, p.decision.clone())
+            let id = ids.lookup(key) ?? results.len()
+            if id == results.len() {
+                ids.insert(key, id)
+                results.push(MutationResult { file: p.file.clone(), line: p.line, decision: p.decision.clone(), status: "uncovered" })
+            }
+            for test_case in b.tests {
+                if !test_case.selectors.contains(selector) { continue }
+                if results[id].status != "uncovered" && results[id].status != "survived" { break }
+                if results[id].runs == 0 {
+                    if h.mutation_limit > 0 && started >= h.mutation_limit {
+                        results[id].status = "skipped"
+                        break
+                    }
+                    started += 1
+                }
+                if (try std.sys.Fs.write("${b.path}.mutant", std.bytes.of_str("$selector"))).is_err() {
+                    k2_notice(mut r, "mutation", "cannot select native branch")
+                    return
+                }
+                let obs = blood.runner.observe_selected_native(test_case.selected, h.policy, test_case.validated, .Binary(b.binary.clone()))
+                results[id].runs += 1
+                results[id].test_name = test_case.selected.name.clone()
+                // A normal run writes the sentinel. Any output here indicates that selection
+                // failed in at least one child, so a passing replay cannot count as a survivor.
+                let unexpected = std.sys.Fs.read_text(b.path) ?? "unreadable"
+                if unexpected != "" {
+                    k2_notice(mut r, "mutation", "native child failed to select the requested branch")
+                    return
+                }
+                results[id].status = k2_mutation_status(obs.stop)
+            }
+        }
+    }
+    let summary = try { write_mutation_report(dir, results)? } catch {
+        std.sys.IoError { .. } => { k2_notice(mut r, "mutation", "cannot write report to $dir"); return }
+    }
+    r.expect_notes.push(summary)
+}

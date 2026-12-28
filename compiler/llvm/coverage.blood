@@ -1,0 +1,99 @@
+/// Native coverage points and atomic counter emission. Point order is shared with the runner.
+namespace compiler;
+
+/// A source line or one lowered control-flow decision arm. Empty `decision` denotes a line.
+/// `block` and `inst` locate the point in BIR; a terminator uses `inst == block.insts.len()`.
+pub struct NativeCoveragePoint {
+    pub line: u64
+    pub decision: str = ""
+    pub arm: u64 = 0
+    pub invertible: bool = false
+    pub block: u32
+    pub inst: u64
+}
+
+/// Enumerate all executable source points, including arms never taken by the test process.
+/// Conditional arms are true=0 and false=1; switch arms follow case order with default last.
+pub fn coverage_points(f: BirFunction, source: UnitSource) -> Vec<NativeCoveragePoint> {
+    let points: Vec<NativeCoveragePoint> = []
+    let src = Option.Some(source.clone())
+    for b in 0..f.blocks.len() {
+        let block = f.blocks[b]
+        let previous: u64 = 0
+        for i in 0..block.insts.len() {
+            let (line, _) = profile_origin_loc(src, block.insts[i].origin)
+            if line > 0 && line != previous {
+                points.push(NativeCoveragePoint { line, block: block.id, inst: i })
+                previous = line
+            }
+        }
+        let (line, _) = profile_block_end_loc(src, block)
+        if line == 0 { continue }
+        let inst = block.insts.len()
+        if line != previous { points.push(NativeCoveragePoint { line, block: block.id, inst }) }
+        let arms: u64 = match block.term {
+            BirTerminator.Branch { .. } => 2
+            BirTerminator.Switch { cases, .. } => cases.len() + 1
+            _ => 0
+        }
+        for arm in 0..arms {
+            points.push(NativeCoveragePoint { line, decision: "${source.name}:bb_${block.id}", arm, invertible: block.term is BirTerminator.Branch, block: block.id, inst })
+        }
+    }
+    points
+}
+
+/// Apply the same target pruning as native unit emission before assigning counter indexes.
+pub fn coverage_unit_points(f: BirFunction, types: Vec<BirTypeNode>, target: str, source: UnitSource) -> Vec<NativeCoveragePoint> fails { BodyGap } {
+    let on = target_from_triple(target) ?? fail BodyGap { reason: "unknown native coverage target" }
+    let cut = f.clone()
+    prune_target_blocks(mut cut, types, on, target)?
+    coverage_points(cut, source)
+}
+
+priv fn coverage_enabled(source: Option<UnitSource>) -> bool {
+    source is Option.Some(s) && s.coverage_base is Option.Some
+}
+
+priv fn coverage_increment(mut out: str, mut fe: FnEmitter, index: str) {
+    let n = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  %cov_ptr_~n = getelementptr i64, ptr @__blood_coverage_counts, i64 ~0\n  %cov_old_~n = atomicrmw add ptr %cov_ptr_~n, i64 1 monotonic, align 8\n", n, index)
+}
+
+priv fn coverage_line(mut out: str, mut fe: FnEmitter, base: u64, points: Vec<NativeCoveragePoint>, mut cursor: u64, block: u32, inst: u64) {
+    if cursor >= points.len() { return }
+    let point = points[cursor]
+    if point.block != block || point.inst != inst || !point.decision.is_empty() { return }
+    coverage_increment(mut out, mut fe, "${base + cursor}")
+    cursor += 1
+}
+
+priv fn coverage_branch(mut out: str, mut fe: FnEmitter, base: u64, points: Vec<NativeCoveragePoint>, mut cursor: u64, block: BirBlock) {
+    fe.coverage_condition = ""
+    if cursor >= points.len() || points[cursor].block != block.id || points[cursor].decision.is_empty() { return }
+    let start = base + cursor
+    match block.term {
+        BirTerminator.Branch { cond, .. } => {
+            let n = fresh_tmp(mut fe)
+            emit_ir2(mut out, fe, "  %cov_mutant_~n = load i64, ptr @__blood_mutant, align 8\n  %cov_invert_~n = icmp eq i64 %cov_mutant_~n, ~0\n  %cov_condition_~n = xor i1 ~1, %cov_invert_~n\n", n, "${start + 1}", fe.frame.regs[cond.to_u64()])
+            fe.coverage_condition = "%cov_condition_$n"
+            emit_ir3(mut out, fe, "  %cov_arm_~n = select i1 ~0, i64 ~1, i64 ~2\n", n, fe.coverage_condition, "$start", "${start + 1}")
+            coverage_increment(mut out, mut fe, "%cov_arm_$n")
+            cursor += 2
+        }
+        BirTerminator.Switch { discr, discr_ty, cases, .. } => {
+            let selected: str = "${start + cases.len()}"
+            for i in 0..cases.len() {
+                let n = fresh_tmp(mut fe)
+                let literal: str = ""
+                push_int_literal(mut literal, discr_ty, cases[i].case)
+                emit_ir3(mut out, fe, "  %cov_case_~n = icmp eq ~0 ~1, ~2\n", n, llvm_scalar(discr_ty), fe.frame.regs[discr.to_u64()], literal)
+                emit_ir2(mut out, fe, "  %cov_arm_~n = select i1 %cov_case_~n, i64 ~0, i64 ~1\n", n, "${start + i}", selected)
+                selected = "%cov_arm_$n"
+            }
+            coverage_increment(mut out, mut fe, selected)
+            cursor += cases.len() + 1
+        }
+        _ => ()
+    }
+}

@@ -621,9 +621,12 @@ fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvoca
         release: req.effective_release(), guard: req.effective_guard(), sanitizer: req.sanitizer,
         store_env,
     })
+    // Several seed processes can contribute to one sparse counter stream.
+    if req.coverage_dir != "" { policy.jobs = 1 }
     let limits = blood.runner.TimeoutConfig.from_env()
     let verdicts = k2_verdicts_for(inv, req, identity, k2_run_library(lib), target, policy, direct)
     let h = K2TestHost {
+        coverage: req.coverage_dir != "", mutate: req.mutate, mutation_limit: req.mutation_limit,
         db: inv.db.clone(), root: root.clone(), dir: dir.clone(), target, direct,
         identity: identity.clone(), policy, limits, sites,
         program: .Some(program), lib: .Some(lib.clone()), sealed_files,

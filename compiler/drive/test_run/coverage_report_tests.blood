@@ -1,0 +1,53 @@
+namespace blood.drive;
+
+test "coverage report aggregates duplicate hits, keeps missed arms, and escapes source" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/a&<.blood", std.bytes.of_str("let x = \"<script>&\"\nif x { hit() }\nmiss()\n"))?
+        let points: Vec<CoveragePoint> = [
+            CoveragePoint { file: "/src/z.blood", line: 9u64, hits: 0u64 },
+            CoveragePoint { file: "/src/a&<.blood", line: 2u64, decision: "if,<x>", arm: 1u64, hits: 0u64 },
+            CoveragePoint { file: "/src/a&<.blood", line: 1u64, hits: 2u64 },
+            CoveragePoint { file: "/src/a&<.blood", line: 2u64, hits: 1u64 },
+            CoveragePoint { file: "/src/a&<.blood", line: 2u64, decision: "if,<x>", arm: 0u64, hits: 1u64 },
+            CoveragePoint { file: "/src/a&<.blood", line: 1u64, hits: 3u64 },
+            CoveragePoint { file: "/src/a&<.blood", line: 3u64, hits: 0u64 },
+        ]
+        let summary = write_coverage_report("/report", points)?
+        assert summary.contains("2/4 lines") && summary.contains("1/2 branches")
+        let json = std.sys.Fs.read_text("/report/coverage.json")?
+        assert json.contains("\"schema_version\":1")
+        assert json.contains("\"lines_found\":4") && json.contains("\"lines_hit\":2")
+        assert json.contains("\"branches_found\":2") && json.contains("\"branches_hit\":1")
+        assert json.contains("\"line\":1,\"hits\":5")
+        assert json.contains("\"decision\":\"if,<x>\",\"arm\":1,\"hits\":0")
+        assert json.find("/src/a&<.blood")? < json.find("/src/z.blood")?
+        let lcov = std.sys.Fs.read_text("/report/lcov.info")?
+        assert lcov.contains("DA:1,5\n") && lcov.contains("DA:9,0\n")
+        assert lcov.contains("LF:3\nLH:2\nBRF:2\nBRH:1\n")
+        assert lcov.find("BRDA:2,")? < lcov.find("SF:/src/z.blood")?
+        let html = std.sys.Fs.read_text("/report/index.html")?
+        assert html.contains("&lt;script&gt;&amp;")
+        assert html.contains("a&amp;&lt;.blood")
+        assert html.contains("if,&lt;x&gt;")
+        assert html.contains("src partial") && html.contains("src miss")
+        assert html.contains("emitted workspace code reachable from selected tests")
+        assert !html.contains("<script>")
+    }
+}
+
+test "coverage report emits empty valid artifacts and is independent of point order" {
+    provide { std.sys.MemFs } {
+        let empty = write_coverage_report("/empty", [])?
+        assert empty.contains("0/0 lines")
+        assert std.sys.Fs.read_text("/empty/coverage.json")?.contains("\"files\":[]")
+        assert std.sys.Fs.read_text("/empty/lcov.info")? == ""
+        let a = CoveragePoint { file: "/missing.blood", line: 1u64, hits: 0u64 }
+        let b = CoveragePoint { file: "/missing.blood", line: 1u64, decision: "d", arm: 2u64, hits: 4u64 }
+        let _ = write_coverage_report("/one", [a.clone(), b.clone()])?
+        let _ = write_coverage_report("/two", [b, a])?
+        assert std.sys.Fs.read_text("/one/coverage.json")? == std.sys.Fs.read_text("/two/coverage.json")?
+        assert std.sys.Fs.read_text("/one/lcov.info")? == std.sys.Fs.read_text("/two/lcov.info")?
+        assert std.sys.Fs.read_text("/one/index.html")? == std.sys.Fs.read_text("/two/index.html")?
+    }
+}

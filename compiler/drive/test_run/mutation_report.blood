@@ -1,0 +1,104 @@
+/// Deterministic mutation results for branch inversion checks.
+namespace blood.drive;
+
+@derive(std.Json)
+pub struct MutationResult {
+    pub file: str
+    pub line: u64
+    pub decision: str
+    pub status: str
+    pub test_name: str = ""
+    pub runs: u64 = 0u64
+}
+
+@derive(Copy, std.Json)
+priv struct MutationTotals {
+    total: u64 = 0u64
+    killed: u64 = 0u64
+    survived: u64 = 0u64
+    uncovered: u64 = 0u64
+    timeout: u64 = 0u64
+    crash: u64 = 0u64
+    error: u64 = 0u64
+    skipped: u64 = 0u64
+}
+
+@derive(std.Json)
+priv struct MutationReport {
+    schema_version: u64 = 1u64
+    kind: str = "branch_inversion"
+    totals: MutationTotals
+    score_numerator: u64
+    score_denominator: u64
+    results: Vec<MutationResult>
+}
+
+priv fn mutation_sort(mut results: Vec<MutationResult>) {
+    results.sort_by(|a: MutationResult, b: MutationResult| -> Ordering {
+        if a.file != b.file { return if a.file < b.file { .Less } else { .Greater } }
+        if a.line != b.line { return if a.line < b.line { .Less } else { .Greater } }
+        if a.decision != b.decision { return if a.decision < b.decision { .Less } else { .Greater } }
+        if a.status != b.status { return if a.status < b.status { .Less } else { .Greater } }
+        if a.test_name != b.test_name { return if a.test_name < b.test_name { .Less } else { .Greater } }
+        if a.runs < b.runs { .Less } else if a.runs > b.runs { .Greater } else { .Equal }
+    })
+}
+
+priv fn mutation_report(mut results: Vec<MutationResult>) -> MutationReport {
+    mutation_sort(mut results)
+    let t = MutationTotals { total: results.len() }
+    for r in results {
+        match r.status {
+            "killed" => t.killed += 1u64
+            "survived" => t.survived += 1u64
+            "uncovered" => t.uncovered += 1u64
+            "timeout" => t.timeout += 1u64
+            "crash" => t.crash += 1u64
+            "error" => t.error += 1u64
+            "skipped" => t.skipped += 1u64
+            _ => t.error += 1u64
+        }
+    }
+    MutationReport {
+        totals: t,
+        score_numerator: t.killed,
+        score_denominator: t.killed + t.survived + t.uncovered,
+        results: std.mem.take(mut results),
+    }
+}
+
+priv fn mutation_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn mutation_html(report: MutationReport) -> str {
+    let t = report.totals
+    let denominator = report.score_denominator
+    let score = if denominator == 0u64 { "—" } else { "${(t.killed * 100u64) / denominator}%" }
+    let out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Mutation report</title>"
+    out.push("<style>:root{color-scheme:light dark;font:15px system-ui,sans-serif}body{max-width:1100px;margin:2rem auto;padding:0 1rem}h1{letter-spacing:-.03em}.summary{display:flex;gap:.75rem;flex-wrap:wrap}.card{background:color-mix(in srgb,CanvasText 6%,Canvas);border:1px solid color-mix(in srgb,CanvasText 15%,Canvas);border-radius:12px;padding:1rem;min-width:8rem}.card strong{font-size:1.5rem}table{width:100%;border-collapse:collapse;margin:2rem 0}th,td{text-align:left;padding:.65rem;border-bottom:1px solid color-mix(in srgb,CanvasText 15%,Canvas)}th{position:sticky;top:0;background:Canvas}.killed{color:#168b5a}.survived,.uncovered{color:#c45b42}.muted{opacity:.7}code{font:13px ui-monospace,SFMono-Regular,monospace}footer{margin:2rem 0}</style></head><body>")
+    out.push("<h1>Mutation report</h1><p>Branch inversion</p><div class=\"summary\"><div class=\"card\">Score<br><strong>$score</strong><br>${t.killed} / $denominator</div><div class=\"card\">Killed<br><strong>${t.killed}</strong></div><div class=\"card\">Survived<br><strong>${t.survived}</strong></div><div class=\"card\">Uncovered<br><strong>${t.uncovered}</strong></div><div class=\"card\">Incomplete<br><strong>${t.timeout + t.crash + t.error + t.skipped}</strong></div></div>")
+    out.push("<p class=\"muted\">Score = killed / (killed + survived + uncovered). Timeouts, crashes, errors and skipped mutations are excluded from the denominator, so the score is incomplete when any occur.</p>")
+    out.push("<p>${t.total} mutations · ${t.timeout} timeout · ${t.crash} crash · ${t.error} error · ${t.skipped} skipped</p>")
+    out.push("<table><thead><tr><th>File</th><th>Line</th><th>Decision</th><th>Status</th><th>Test</th><th>Runs</th></tr></thead><tbody>")
+    for r in report.results {
+        let file = mutation_escape(r.file)
+        let decision = mutation_escape(r.decision)
+        let status = mutation_escape(r.status)
+        let test_name = mutation_escape(r.test_name)
+        out.push("<tr><td><code>$file</code></td><td>${r.line}</td><td><code>$decision</code></td><td class=\"$status\">$status</td><td>$test_name</td><td>${r.runs}</td></tr>")
+    }
+    out.push("</tbody></table><footer class=\"muted\">Generated by Blood</footer></body></html>\n")
+    out
+}
+
+/// Write `mutations.json` and a self-contained `mutations.html` in `dir`.
+pub fn write_mutation_report(dir: str, results: Vec<MutationResult>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted = results.clone()
+    let report = mutation_report(mut sorted)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/mutations.json", std.bytes.of_str("${std.json.encode<MutationReport>(report)}\n"))?
+    std.sys.Fs.write("$dir/mutations.html", std.bytes.of_str(mutation_html(report)))?
+    let t = report.totals
+    "Mutation score: ${t.killed}/${report.score_denominator} killed (${t.survived} survived, ${t.uncovered} uncovered; ${t.timeout + t.crash + t.error + t.skipped} incomplete)\nReport: $dir/mutations.html"
+}

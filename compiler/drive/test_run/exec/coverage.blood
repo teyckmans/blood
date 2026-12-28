@@ -1,0 +1,139 @@
+/// Instrumented binaries own independent, dense counter ranges. Only the runner joins them by source.
+namespace blood.drive;
+
+priv struct CoverageBatch {
+    binary: str
+    path: str
+    points: Vec<CoveragePoint> = []
+    // Both arms map to the true-arm counter index + 1. Zero means no mutation.
+    selectors: Vec<u64> = []
+    tests: Vec<MutationTest> = []
+    runs: u64 = 0
+}
+
+// Generate the small process boundary alongside the test executable. Byte literals keep arbitrary
+// checkout and scratch paths out of C string syntax. A complete run always ends with a sentinel.
+priv fn k2_counter_runtime(path: str, count: u64, mutate: bool) -> str {
+    let c = "#include <stdint.h>\n#include <stdio.h>\n"
+    c.push("uint64_t __blood_coverage_counts[${count + 1}];\nuint64_t __blood_mutant;\n")
+    c.push("static const unsigned char output_path[] = {")
+    for byte in std.bytes.of_str(path) { c.push("$byte,") }
+    c.push("0};\n")
+    if mutate {
+        c.push("static const unsigned char selector_path[] = {")
+        for byte in std.bytes.of_str("$path.mutant") { c.push("$byte,") }
+        c.push("0};\n")
+        c.push("__attribute__((constructor)) static void select_mutant(void) {\n")
+        c.push("  FILE *f = fopen((const char *)selector_path, \"r\"); if (!f) return;\n")
+        c.push("  unsigned long long m; if (fscanf(f, \"%llu\", &m) == 1) __blood_mutant = (uint64_t)m; fclose(f);\n}\n")
+    }
+    c.push("__attribute__((destructor)) static void save_counters(void) {\n")
+    c.push("  if (__blood_mutant) return;\n  FILE *f = fopen((const char *)output_path, \"a\"); if (!f) return;\n")
+    c.push("  for (size_t i = 0; i < $count; i++) if (__blood_coverage_counts[i]) fprintf(f, \"%zu %llu\\n\", i, (unsigned long long)__blood_coverage_counts[i]);\n")
+    c.push("  fputs(\"end\\n\", f); fclose(f);\n}\n")
+    c
+}
+
+// PkgProgram.files includes fetched dependency manifests in addition to checkout members.
+priv fn k2_coverage_member(path: str, pkgs: Vec<blood.PkgMeta>) -> bool {
+    if path.starts_with(".blood/pkgs/") || test_file_path(path) { return false }
+    for pkg in pkgs {
+        if pkg.is_external && pkg.root != "" && path.starts_with("${pkg.root}/") { return false }
+    }
+    true
+}
+
+priv fn k2_prepare_coverage(closed: blood.query.ClosedBundle, mut sources: Map<blood.link.UnitId, compiler.UnitSource>, mut native: blood.emit.NativeLinkSpec, h: K2TestHost, scratch: str, bin: str) -> CoverageBatch needs { std.sys.Fs } fails { blood.drive_core.Fault } {
+    let batch = CoverageBatch { binary: bin.clone(), path: "${h.dir}/hits-${h.batches.len()}" }
+    let files = Set.new<str>()
+    if h.program is .Some(program) {
+        for f in program.files {
+            let path = normalize_rel_path(f.path)
+            if !f.is_test && k2_coverage_member(path, program.pkgs) { let _ = files.insert(path) }
+        }
+    }
+    for u in closed.units {
+        let .Some(s) = sources.lookup(u.id) else { continue }
+        if !files.contains(normalize_rel_path(s.file)) { continue }
+        let (body, types) = try { blood.emit.emit_decode_unit_body_only(u.unit)? } catch {
+            why => fail blood.emit.emit_fault_to_fault(why, "coverage")
+        }
+        let points = try { compiler.coverage_unit_points(body, types, closed.target, s)? } catch {
+            compiler.BodyGap { reason } => fail blood.drive_core.build_fault_word(.Lower, s.name, reason, .Emit)
+        }
+        s.coverage_base = .Some(batch.points.len())
+        for p in points {
+            if h.mutate {
+                let selector: u64 = if p.invertible { batch.points.len() + 1 - p.arm } else { 0 }
+                batch.selectors.push(selector)
+            }
+            batch.points.push(CoveragePoint { file: s.file.clone(), line: p.line, decision: p.decision.clone(), arm: p.arm, hits: 0 })
+        }
+        sources.insert(u.id, s)
+    }
+    let path = "$scratch/coverage.c"
+    try { std.sys.Fs.write(path, std.bytes.of_str(k2_counter_runtime(batch.path, batch.points.len(), h.mutate)))? } catch {
+        std.sys.IoError { .. } => fail blood.drive_core.build_fault_word(.Lower, "coverage", "cannot write counter runtime", .Emit)
+    }
+    native.c_sources.push(path)
+    batch
+}
+
+priv fn k2_counter_hits(text: str, count: u64) -> Option<Vec<(u64, u64)>> {
+    if !text.ends_with("end\n") { return .None }
+    let hits: Vec<(u64, u64)> = []
+    for row in text.lines() {
+        if row == "end" { continue }
+        let pair = row.split(" ")
+        if pair.len() != 2 { return .None }
+        let slot = std.num.parse_u64(pair[0]) ?? std.u64.MAX
+        let n = std.num.parse_u64(pair[1]) ?? 0u64
+        if slot >= count || n == 0 { return .None }
+        hits.push((slot, n))
+    }
+    .Some(hits)
+}
+
+priv fn k2_observe_binary(mut h: K2TestHost, t: blood.runner.SelectedTest, validated: blood.runner.ValidatedNativeCase, bin: str) -> blood.runner.TestObservation needs { std.os.Libc, std.sys.Fs } {
+    let obs = blood.runner.observe_selected_native(t, h.policy, validated, .Binary(bin.clone()))
+    if !h.coverage { return obs }
+    for i in 0..h.batches.len() {
+        if h.batches[i].binary != bin { continue }
+        let path = h.batches[i].path.clone()
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if k2_counter_hits(text, h.batches[i].points.len()) is .Some(hits) {
+            for (slot, n) in hits {
+                let old = h.batches[i].points[slot].hits
+                h.batches[i].points[slot].hits = if old > std.u64.MAX - n { std.u64.MAX } else { old + n }
+            }
+            if h.mutate && obs.stop is .Complete {
+                let selected = k2_mutation_test(h.batches[i].selectors, hits, t, validated)
+                h.batches[i].tests.push(selected)
+            }
+            h.batches[i].runs += 1
+        } else {
+            h.coverage_error = "missing or incomplete counters for ${t.name}"
+        }
+        if (try std.sys.Fs.write(path, [])).is_err() { h.coverage_error = "cannot clear previous coverage counts" }
+        return obs
+    }
+    h.coverage_error = "no counter map for ${t.name}"
+    obs
+}
+
+priv fn k2_finish_coverage(mut r: K2Receipt, h: K2TestHost, dir: str) needs { std.sys.Fs, std.os.Libc } {
+    if h.coverage_error != "" { k2_notice(mut r, "coverage", h.coverage_error); return }
+    let points: Vec<CoveragePoint> = []
+    let runs: u64 = 0
+    for b in h.batches {
+        if b.runs == 0 { continue }
+        points.append_cloned(b.points)
+        runs += b.runs
+    }
+    if runs == 0 { k2_notice(mut r, "coverage", "no instrumented native tests ran"); return }
+    let summary = try { write_coverage_report(dir, points)? } catch {
+        std.sys.IoError { .. } => { k2_notice(mut r, "coverage", "cannot write report to $dir"); return }
+    }
+    r.expect_notes.push(summary)
+    if h.mutate { k2_run_mutations(mut r, h, dir) }
+}

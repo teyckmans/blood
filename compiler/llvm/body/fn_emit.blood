@@ -115,6 +115,8 @@ priv struct MovemaskCache {
 
 /// `at` is the current instruction, or None between instructions and at terminators.
 pub struct FnEmitter {
+    /// The current covered conditional after applying the selected branch-inversion mutant.
+    pub coverage_condition: str = ""
     steps: StepCount = StepCount.Off
     /// Contract markers charge a step instead of suspending the countdown (`step_inst`).
     monotonic_contracts: bool = false

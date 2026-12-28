@@ -1384,6 +1384,8 @@ priv fn sample_argv_for_flag(verb: str, flag: str) -> Vec<str> {
         if flag == "--seed" || flag == "--fuzz" { return ["test", flag.clone(), "7", "app.t"] }
         if flag == "--seeds" { return ["test", "--seeds", "0:2", "app.t"] }
         if flag == "--engine" { return ["test", "--engine", "native", "app.t"] }
+        if flag == "--coverage-dir" { return ["test", "--coverage", "--coverage-dir", "result"] }
+        if flag == "--mutation-limit" { return ["test", "--mutate", "--mutation-limit", "1"] }
         if flag == "--slowest" { return ["test", "--slowest", "5", "app.t"] }
         if flag == "--trials" || flag == "--shrink-probes" { return ["test", flag.clone(), "5", "app.t"] }
         if flag == "--replay" {

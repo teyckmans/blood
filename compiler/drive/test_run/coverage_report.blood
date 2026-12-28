@@ -1,0 +1,186 @@
+/// Deterministic, self-contained coverage reports for one test invocation.
+namespace blood.drive;
+
+/// One observed executable line or branch arm. Lines are one-based; an empty decision denotes a line.
+pub struct CoveragePoint {
+    pub file: str
+    pub line: u64
+    pub decision: str = ""
+    pub arm: u64 = 0u64
+    pub hits: u64
+}
+
+@derive(Copy, std.Json)
+priv struct CoverageTotals {
+    lines_found: u64 = 0u64
+    lines_hit: u64 = 0u64
+    branches_found: u64 = 0u64
+    branches_hit: u64 = 0u64
+}
+
+@derive(Copy, std.Json)
+priv struct CoverageLine { line: u64, hits: u64 }
+
+@derive(std.Json)
+priv struct CoverageBranch { line: u64, decision: str, arm: u64, hits: u64 }
+
+@derive(std.Json)
+priv struct CoverageFile {
+    path: str
+    totals: CoverageTotals
+    lines: Vec<CoverageLine>
+    branches: Vec<CoverageBranch>
+}
+
+@derive(std.Json)
+priv struct CoverageReport {
+    schema_version: u64 = 1u64
+    totals: CoverageTotals
+    files: Vec<CoverageFile>
+}
+
+priv fn coverage_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+priv fn coverage_sort(mut points: Vec<CoveragePoint>) {
+    points.sort_by(|a: CoveragePoint, b: CoveragePoint| -> Ordering {
+        if a.file != b.file { return if a.file < b.file { .Less } else { .Greater } }
+        if a.line != b.line { return if a.line < b.line { .Less } else { .Greater } }
+        if a.decision != b.decision { return if a.decision < b.decision { .Less } else { .Greater } }
+        if a.arm < b.arm { .Less } else if a.arm > b.arm { .Greater } else { .Equal }
+    })
+}
+
+priv fn coverage_totals(lines: Vec<CoverageLine>, branches: Vec<CoverageBranch>) -> CoverageTotals {
+    let t = CoverageTotals { lines_found: lines.len(), branches_found: branches.len() }
+    for line in lines { if line.hits > 0u64 { t.lines_hit += 1u64 } }
+    for branch in branches { if branch.hits > 0u64 { t.branches_hit += 1u64 } }
+    t
+}
+
+/// Sum duplicate observations, retain zero-hit points, and sort files, lines, and branch arms.
+priv fn coverage_aggregate(mut points: Vec<CoveragePoint>) -> CoverageReport {
+    coverage_sort(mut points)
+    let files: Vec<CoverageFile> = []
+    let totals = CoverageTotals {}
+    let at: u64 = 0u64
+    while at < points.len() {
+        let path = points[at].file.clone()
+        let lines: Vec<CoverageLine> = []
+        let branches: Vec<CoverageBranch> = []
+        while at < points.len() && points[at].file == path {
+            let line = points[at].line
+            let line_hits: u64 = 0u64
+            let branch_max: u64 = 0u64
+            let has_line = false
+            while at < points.len() && points[at].file == path && points[at].line == line {
+                let decision = points[at].decision.clone()
+                let arm = points[at].arm
+                let hits: u64 = 0u64
+                while at < points.len() && points[at].file == path && points[at].line == line && points[at].decision == decision && points[at].arm == arm {
+                    hits = coverage_add(hits, points[at].hits)
+                    at += 1u64
+                }
+                if decision == "" {
+                    line_hits = coverage_add(line_hits, hits)
+                    has_line = true
+                } else {
+                    branches.push(CoverageBranch { line, decision, arm, hits })
+                    if hits > branch_max { branch_max = hits }
+                }
+            }
+            // A branch arm also identifies an executable line when no separate line point exists.
+            lines.push(CoverageLine { line, hits: if has_line { line_hits } else { branch_max } })
+        }
+        let ft = coverage_totals(lines, branches)
+        totals.lines_found += ft.lines_found
+        totals.lines_hit += ft.lines_hit
+        totals.branches_found += ft.branches_found
+        totals.branches_hit += ft.branches_hit
+        files.push(CoverageFile { path, totals: ft, lines, branches })
+    }
+    CoverageReport { totals, files }
+}
+
+priv fn coverage_lcov(report: CoverageReport) -> str {
+    let out = ""
+    for file in report.files {
+        out.push("SF:${file.path}\n")
+        for line in file.lines { out.push("DA:${line.line},${line.hits}\n") }
+        for branch in file.branches {
+            let block = std.hash.fnv1a(std.bytes.of_str(branch.decision).view_of())
+            out.push("BRDA:${branch.line},$block,${branch.arm},${branch.hits}\n")
+        }
+        out.push("LF:${file.totals.lines_found}\nLH:${file.totals.lines_hit}\nBRF:${file.totals.branches_found}\nBRH:${file.totals.branches_hit}\nend_of_record\n")
+    }
+    out
+}
+
+priv fn coverage_escape(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn coverage_percent(hit: u64, found: u64) -> u64 {
+    if found == 0u64 { 100u64 } else { (hit * 100u64) / found }
+}
+
+priv fn coverage_html(report: CoverageReport) -> str needs { std.sys.Fs } {
+    let t = report.totals
+    let out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Coverage report</title>"
+    out.push("<style>:root{color-scheme:light dark;font:15px system-ui,sans-serif}body{max-width:1100px;margin:2rem auto;padding:0 1rem}h1,h2{letter-spacing:-.03em}.summary,.files{display:flex;gap:1rem;flex-wrap:wrap}.card{background:color-mix(in srgb,CanvasText 6%,Canvas);border:1px solid color-mix(in srgb,CanvasText 15%,Canvas);border-radius:12px;padding:1rem}.card strong{font-size:1.5rem}.files{display:block;padding:0}.files li{margin:.5rem 0}section{margin:2.5rem 0}pre{overflow:auto;line-height:1.5;border:1px solid color-mix(in srgb,CanvasText 15%,Canvas);border-radius:10px;padding:.5rem}code{font:13px ui-monospace,SFMono-Regular,monospace}.src{display:block;white-space:pre}.num{display:inline-block;width:4.5em;text-align:right;padding-right:1em;opacity:.6;user-select:none}.miss{background:color-mix(in srgb,#e24b50 24%,Canvas)}.partial{background:color-mix(in srgb,#e9aa31 22%,Canvas)}.hit{background:color-mix(in srgb,#2ba873 15%,Canvas)}.branch{margin:.5rem 0}.muted{opacity:.7}</style></head><body>")
+    out.push("<h1>Coverage report</h1><p class=\"muted\">Scope: emitted workspace code reachable from selected tests. Test files and non-linked functions are excluded. Branch counts represent lowered branch arms.</p><div class=\"summary\"><div class=\"card\">Lines<br><strong>${coverage_percent(t.lines_hit, t.lines_found)}%</strong><br>${t.lines_hit} / ${t.lines_found}</div><div class=\"card\">Branches<br><strong>${coverage_percent(t.branches_hit, t.branches_found)}%</strong><br>${t.branches_hit} / ${t.branches_found}</div></div>")
+    out.push("<h2>Files</h2><ul class=\"files\">")
+    for i in 0u64..report.files.len() {
+        let f = report.files[i]
+        out.push("<li><a href=\"#file-$i\">${coverage_escape(f.path)}</a> — ${f.totals.lines_hit}/${f.totals.lines_found} lines, ${f.totals.branches_hit}/${f.totals.branches_found} branches</li>")
+    }
+    out.push("</ul>")
+    for i in 0u64..report.files.len() {
+        let f = report.files[i]
+        out.push("<section id=\"file-$i\"><h2>${coverage_escape(f.path)}</h2><p class=\"muted\">${f.totals.lines_hit} of ${f.totals.lines_found} lines; ${f.totals.branches_hit} of ${f.totals.branches_found} branches</p>")
+        let source: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(f.path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        if source is .None {
+            out.push("<p class=\"muted\">Source is unavailable.</p>")
+        } else {
+            let .Some(source_text) = source else { continue }
+            let source_lines = source_text.split("\n")
+            out.push("<pre><code>")
+            let ci: u64 = 0u64
+            for n in 1u64..=source_lines.len() {
+                while ci < f.lines.len() && f.lines[ci].line < n { ci += 1u64 }
+                let has_line = ci < f.lines.len() && f.lines[ci].line == n
+                let cls = if !has_line { "src" } else if f.lines[ci].hits == 0u64 { "src miss" } else {
+                    let missed_arm = false
+                    for b in f.branches { if b.line == n && b.hits == 0u64 { missed_arm = true } }
+                    if missed_arm { "src partial" } else { "src hit" }
+                }
+                let line_text = coverage_escape(source_lines[n - 1u64].trim_end())
+                out.push("<span class=\"$cls\"><span class=\"num\">$n</span>$line_text</span>\n")
+            }
+            out.push("</code></pre>")
+        }
+        if f.branches.len() > 0u64 {
+            out.push("<h3>Branches</h3>")
+            for b in f.branches {
+                let state = if b.hits > 0u64 { "hit" } else { "missed" }
+                out.push("<div class=\"branch\">Line ${b.line} · ${coverage_escape(b.decision)} · arm ${b.arm}: <strong>$state</strong> (${b.hits} hits)</div>")
+            }
+        }
+        out.push("</section>")
+    }
+    out.push("</body></html>\n")
+    out
+}
+
+/// Write `coverage.json`, `lcov.info`, and self-contained `index.html` in `dir`.
+pub fn write_coverage_report(dir: str, points: Vec<CoveragePoint>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sorted = points.clone()
+    let report = coverage_aggregate(mut sorted)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write("$dir/coverage.json", std.bytes.of_str("${std.json.encode<CoverageReport>(report)}\n"))?
+    std.sys.Fs.write("$dir/lcov.info", std.bytes.of_str(coverage_lcov(report)))?
+    std.sys.Fs.write("$dir/index.html", std.bytes.of_str(coverage_html(report)))?
+    let t = report.totals
+    "Coverage: ${t.lines_hit}/${t.lines_found} lines (${coverage_percent(t.lines_hit, t.lines_found)}%), ${t.branches_hit}/${t.branches_found} branches (${coverage_percent(t.branches_hit, t.branches_found)}%)\nReport: $dir/index.html"
+}

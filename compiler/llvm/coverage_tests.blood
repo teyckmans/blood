@@ -1,0 +1,128 @@
+/// Coverage source maps and LLVM counter lowering.
+namespace compiler;
+
+priv fn coverage_probe() -> BirFunction {
+    let inst = ir_probe_const(0, BirLiteral.Bool { value: true })
+    inst.origin = Option.Some(0u32)
+    let f = ir_probe_fn(0, [], [], 0, [0], [inst], 0)
+    f.blocks[0].term = BirTerminator.Branch { cond: 0, then_bb: 1, else_bb: 2, weights: Option.None }
+    f.blocks.push(BirBlock { id: 1, label: "", insts: [], term: BirTerminator.Return { value: 0, origin: Option.Some(1u32) }, loop_origin: Option.None })
+    f.blocks.push(BirBlock { id: 2, label: "", insts: [], term: BirTerminator.Return { value: 0, origin: Option.Some(2u32) }, loop_origin: Option.None })
+    f
+}
+
+priv fn coverage_source() -> UnitSource {
+    UnitSource { file: "sample.blood", name: "sample.choose", line: 9u32, expr_locs: [SourceLineCol { line: 10u32, col: 3u32 }, SourceLineCol { line: 11u32, col: 5u32 }, SourceLineCol { line: 13u32, col: 5u32 }], coverage_base: Option.Some(7u64) }
+}
+
+test "native coverage map retains both branch arms and unexecuted return lines" {
+    let points = coverage_points(coverage_probe(), coverage_source())
+    assert points.len() == 5
+    assert points[0].line == 10 && points[0].decision == ""
+    assert points[1].decision == "sample.choose:bb_0" && points[1].arm == 0
+    assert points[2].decision == points[1].decision && points[2].arm == 1
+    assert points[1].invertible && points[2].invertible && !points[0].invertible
+    assert points[3].line == 11 && points[4].line == 13
+    let target_points = coverage_unit_points(coverage_probe(), [BirTypeNode.Bool], "aarch64-apple-darwin", coverage_source())?
+    assert target_points.len() == points.len()
+}
+
+test "native coverage switch maps cases and default with stable indexes" {
+    let f = coverage_probe()
+    f.blocks[0].term = BirTerminator.Switch { discr: 0, discr_ty: BirScalar.U8, cases: [BirSwitchCase { case: 2, block: 1 }, BirSwitchCase { case: 5, block: 2 }], default_bb: 2 }
+    let points = coverage_points(f, coverage_source())
+    assert points.len() == 6
+    assert points[1].arm == 0 && points[2].arm == 1 && points[3].arm == 2
+    assert points[1].decision == points[3].decision
+    assert !points[1].invertible && !points[3].invertible
+}
+
+test "native coverage selects one atomic counter for each conditional arm" {
+    let f = coverage_probe()
+    let points = coverage_points(f, coverage_source())
+    let fe = plain_frame()
+    fe.frame.regs.push("%condition")
+    let cursor: u64 = 0
+    let out: str = "@__blood_coverage_counts = external global i64\n@__blood_mutant = external global i64\ndefine void @probe(i1 %condition) {\nentry:\n"
+    coverage_line(mut out, mut fe, 7, points, mut cursor, 0, 0)
+    coverage_branch(mut out, mut fe, 7, points, mut cursor, f.blocks[0])
+    out.push("  ret void\n}\n")
+    assert cursor == 3
+    assert out.contains(", i64 8, i64 9") && out.contains("xor i1 %condition, %cov_invert_")
+    assert out.contains("icmp eq i64 %cov_mutant_1, 9")
+    assert out.contains("atomicrmw add") && out.contains("i64 7")
+    provide { std.os.Libc } { let cc = ir_judge_cc(); assert cc != ""; ir_judge(cc, "native_coverage_branch", out)? }
+}
+
+test "native coverage switch selects a counter and accepts signed case literals" {
+    let f = coverage_probe()
+    f.blocks[0].term = BirTerminator.Switch { discr: 0, discr_ty: BirScalar.I8, cases: [BirSwitchCase { case: 255, block: 1 }, BirSwitchCase { case: 5, block: 2 }], default_bb: 2 }
+    let points = coverage_points(f, coverage_source())
+    let fe = plain_frame()
+    fe.frame.regs.push("%value")
+    let cursor: u64 = 1
+    let out: str = "@__blood_coverage_counts = external global i64\ndefine void @probe(i8 %value) {\nentry:\n"
+    coverage_branch(mut out, mut fe, 7, points, mut cursor, f.blocks[0])
+    out.push("  ret void\n}\n")
+    assert cursor == 4
+    assert out.contains("icmp eq i8 %value, -1")
+    provide { std.os.Libc } { let cc = ir_judge_cc(); assert cc != ""; ir_judge(cc, "native_coverage_switch", out)? }
+}
+
+test "native unit coverage emits its global declaration and preserves every branch block" {
+    let m = empty_module()
+    m.types = [BirTypeNode.Bool]
+    m.refs = [tcallee(0xC0FEu64)]
+    let f = coverage_probe()
+    let Option.Some(own) = std.mem.replace(mut f.counted, Option<FnOwnership>.None) else { assert false; return }
+    own.blocks.push(BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
+    own.blocks.push(BlockOwnership { dead_on_entry: [], entry: [], insts: [] })
+    f.counted = Option.Some(own)
+    m.functions.push(BirFunctionEntry { def: 0, function: f })
+    let w = BirWire { target: "x86_64-unknown-linux-gnu", entry_abi: EntryAbi.Program, arena_capacity_bytes: 0, unchecked_bounds: false, module: m, library: Option<AbiPlan>.None }
+    let u = ir_probe_unit(w, [])?
+    u.source = Option.Some(coverage_source())
+    let ir = emit_fn_unit(u)?
+    assert ir.contains("@__blood_coverage_counts = external global i64")
+    assert ir.contains("bb_1:") && ir.contains("bb_2:")
+    assert ir.contains("atomicrmw add")
+    assert ir.contains("br i1 %cov_condition_")
+    provide { std.os.Libc } { let cc = ir_judge_cc(); assert cc != ""; ir_judge(cc, "native_coverage_unit", ir)? }
+}
+
+test "native coverage runtime inverts only the selected branch and counts the taken arms" {
+    let f = coverage_probe()
+    let points = coverage_points(f, coverage_source())
+    let fe = plain_frame()
+    fe.frame.regs.push("%condition")
+    let cursor: u64 = 0
+    let out: str = "@__blood_coverage_counts = global [5 x i64] zeroinitializer, align 8\n@__blood_mutant = global i64 0, align 8\ndefine i1 @probe(i1 %condition) {\nentry:\n"
+    coverage_line(mut out, mut fe, 0, points, mut cursor, 0, 0)
+    coverage_branch(mut out, mut fe, 0, points, mut cursor, f.blocks[0])
+    out.push("  ret i1 ${fe.coverage_condition}\n}\n")
+    out.push("define i32 @main() {\nentry:\n  %a = call i1 @probe(i1 true)\n  store i64 2, ptr @__blood_mutant, align 8\n  %b = call i1 @probe(i1 true)\n  store i64 3, ptr @__blood_mutant, align 8\n  %c = call i1 @probe(i1 true)\n  %p1 = getelementptr i64, ptr @__blood_coverage_counts, i64 1\n  %p2 = getelementptr i64, ptr @__blood_coverage_counts, i64 2\n  %n0 = load i64, ptr @__blood_coverage_counts, align 8\n  %n1 = load i64, ptr %p1, align 8\n  %n2 = load i64, ptr %p2, align 8\n  %ok0 = icmp eq i64 %n0, 3\n  %ok1 = icmp eq i64 %n1, 2\n  %ok2 = icmp eq i64 %n2, 1\n  %notb = xor i1 %b, true\n  %ab = and i1 %a, %notb\n  %abc = and i1 %ab, %c\n  %n01 = and i1 %ok0, %ok1\n  %n012 = and i1 %n01, %ok2\n  %ok = and i1 %abc, %n012\n  %status = select i1 %ok, i32 0, i32 1\n  ret i32 %status\n}\n")
+    provide { std.os.Libc } {
+        csa_clang_o3_run("native_coverage_mutation", [("probe.ll", out)])?
+    }
+}
+
+test "source metadata wire excludes transient native coverage placement" {
+    let source = coverage_source()
+    let plain = source.clone()
+    plain.coverage_base = Option.None
+    let old: buf<u8> = std.buf.new()
+    bind.Pack.pack(plain.file, mut old)
+    bind.Pack.pack(plain.name, mut old)
+    bind.Pack.pack(plain.line, mut old)
+    bind.Pack.pack(plain.expr_locs, mut old)
+    bind.Pack.pack(plain.dir, mut old)
+    let packed: buf<u8> = std.buf.new()
+    bind.Pack.pack(source, mut packed)
+    assert old.len() == packed.len()
+    for i in 0..old.len() { assert old.get(i) == packed.get(i) }
+    let bytes = packed.view_of()
+    let r = bind.reader(bytes)?
+    let decoded: UnitSource = bind.Pack.unpack(bytes, mut r)?
+    bind.finished(bytes, r)?
+    assert decoded == plain
+}

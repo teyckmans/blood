@@ -1,0 +1,71 @@
+/// Coverage identity, source hashing and worker-side effect contracts.
+namespace blood.emit;
+
+priv fn ec_source(base: u64) -> compiler.UnitSource {
+    compiler.UnitSource { file: "app.blood", name: "app.covered", line: 1u32, expr_locs: [compiler.SourceLineCol { line: 2u32, col: 3u32 }], coverage_base: Option.Some(base) }
+}
+
+test "coverage source hashing agrees before and after lazy source attachment" {
+    let u = ed_sample_fn_unit(101u64)?
+    let sources = Map.new<blood.link.UnitId, compiler.UnitSource>()
+    sources.insert(u.id, ec_source(9))
+    let lazy: Vec<u8> = []
+    emit_pack_unit_source(u, sources, true, mut lazy)
+    u.source = Option.Some(ec_source(9))
+    let eager: Vec<u8> = []
+    emit_pack_unit_source(u, Map.new(), false, mut eager)
+    assert eager == lazy
+    u.source = Option.Some(ec_source(10))
+    let changed: Vec<u8> = []
+    emit_pack_unit_source(u, Map.new(), false, mut changed)
+    assert changed != eager
+    let original = efc_test_emitter()?
+    let covered = emit_with_coverage_identity(original, sources)
+    assert emit_coverage_emitter(covered) && !emit_coverage_emitter(original)
+    assert emit_with_coverage_identity(covered, sources).tool_flags == covered.tool_flags
+}
+
+test "coverage workers clear pure function and runtime summaries for all callers" {
+    let table = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    table.emitter = compiler.unit_emitter_id_coverage(table.emitter)
+    for ce in mut table.callees { ce.abi.memory = compiler.FnMemory.None; ce.abi.willreturn = true }
+    for rc in mut table.rt_callees { rc.memory = compiler.FnMemory.None; rc.willreturn = true }
+    let ids: Vec<blood.link.UnitId> = [ce.id for ce in table.callees]
+    let rt_ids: Vec<blood.link.UnitId> = [rc.id for rc in table.rt_callees]
+    let ctx = emit_direct_worker_ctx_from_table(move table)?
+    for id in ids {
+        let abi = ctx.env.callee_by_id.lookup(id) ?? { assert false; return }
+        assert abi.memory is compiler.FnMemory.Impure && !abi.willreturn
+    }
+    for id in rt_ids {
+        let abi = ctx.env.callee_by_id.lookup(id) ?? { assert false; return }
+        assert abi.memory is compiler.FnMemory.Impure && !abi.willreturn
+    }
+}
+
+test "coverage source placement survives parallel native worker waves" {
+    let target = blood.drive_core.host_target_triple()
+    let table = efc_sample_table(target, false)?
+    table.emitter = compiler.unit_emitter_id_coverage(table.emitter)
+    let jobs: Vec<DirectBucketJob> = []
+    for i in 0u64..2u64 {
+        let name = "app.covered_$i"
+        let uid = blood.link.unit_id_name(compiler.public_symbol(name))
+        let hash = ed_hash(501u64 + i)
+        let f = ed_u64_const_fn(42, false)
+        f.blocks[0].insts[0].origin = Option.Some(0u32)
+        let u = ed_u64_fn_unit(name, 501u64 + i, f, [blood.UnitRef.Here], [Option.Some(hash)], [Option.Some(blood.link.DefRef.Unit { id: uid })])?
+        u.source = Option.Some(ec_source(7u64 + i))
+        jobs.push(DirectBucketJob { bucket: i.to_u8(), spec_digest: ed_hash(600u64 + i), units: [u] })
+    }
+    let ctx = emit_direct_worker_ctx_from_table(move table)?
+    let parallel = emit_direct_run_jobs(ctx, jobs.clone(), 4)?
+    assert parallel.len() == 2
+    for i in 0..parallel.len() {
+        let single = emit_direct_run_bucket(ctx, jobs[i].clone())?
+        assert parallel[i].ir == single.ir
+        assert parallel[i].ir.contains("atomicrmw add")
+        assert parallel[i].ir.contains("ptr @__blood_coverage_counts, i64 ${7u64 + i}")
+        assert std.text.count(parallel[i].ir, "@__blood_coverage_counts = external global i64") == 1
+    }
+}

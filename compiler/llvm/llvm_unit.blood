@@ -659,6 +659,10 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
     let eff_mask: u16 = if input.monotonic_contracts { 0u16 } else { x86_target_feature_effective(target, input.target_attrs, input.simd_isa, input.function.target_features) }
     let rows: Vec<EmitRow> = Vec.with_capacity(input.rt_decls.len() + 32u64 + parts.refs.callees.len() + parts.strings.texts.len() + parts.bodies.len() + parts.glue.len() + parts.helpers.len() + parts.printers.len() + e.md.nodes.len())
     let meta = tracked_meta(e.memo)
+    if coverage_enabled(input.source) {
+        rows.push(external_global_row("@__blood_coverage_counts", "@__blood_coverage_counts = external global i64"))
+        rows.push(external_global_row("@__blood_mutant", "@__blood_mutant = external global i64"))
+    }
     push_tracked_rt_decl_rows(mut rows, input.rt_decls, meta, e.memo.abi.ptr)?
     check_reachable_struct_layouts(m, mut e.memo.abi, parts.refs.tys, parts.refs.enums)?
     let has_c_decl_op: bool = for oi in 0..parts.ops.len() { if op_may_add_c_decl(parts.ops[oi]) { break true } } else { false }

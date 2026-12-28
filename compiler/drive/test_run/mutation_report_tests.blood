@@ -1,0 +1,43 @@
+namespace blood.drive;
+
+test "mutation report sorts results, scores completed mutations, and escapes HTML" {
+    provide { std.sys.MemFs } {
+        let results: Vec<MutationResult> = [
+            MutationResult { file: "z.blood", line: 9u64, decision: "d", status: "skipped" },
+            MutationResult { file: "a&<.blood", line: 3u64, decision: "if <x>", status: "survived", test_name: "<script>", runs: 2u64 },
+            MutationResult { file: "a&<.blood", line: 2u64, decision: "if <x>", status: "killed", test_name: "test & one", runs: 1u64 },
+            MutationResult { file: "a&<.blood", line: 4u64, decision: "if <x>", status: "uncovered" },
+            MutationResult { file: "a&<.blood", line: 5u64, decision: "if <x>", status: "timeout" },
+            MutationResult { file: "a&<.blood", line: 6u64, decision: "if <x>", status: "crash" },
+            MutationResult { file: "a&<.blood", line: 7u64, decision: "if <x>", status: "error" },
+        ]
+        let summary = write_mutation_report("/report", results)?
+        assert summary.contains("1/3 killed") && summary.contains("4 incomplete")
+        let json = std.sys.Fs.read_text("/report/mutations.json")?
+        assert json.contains("\"schema_version\":1") && json.contains("\"kind\":\"branch_inversion\"")
+        assert json.contains("\"score_numerator\":1") && json.contains("\"score_denominator\":3")
+        assert json.contains("\"total\":7") && json.contains("\"skipped\":1")
+        assert json.find("\"line\":2")? < json.find("\"line\":3")?
+        assert json.find("a&<.blood")? < json.find("z.blood")?
+        let html = std.sys.Fs.read_text("/report/mutations.html")?
+        assert html.contains("33%") && html.contains("killed / (killed + survived + uncovered)")
+        assert html.contains("a&amp;&lt;.blood") && html.contains("if &lt;x&gt;")
+        assert html.contains("&lt;script&gt;") && html.contains("test &amp; one")
+        assert !html.contains("<script>")
+        assert html.contains("Timeouts, crashes, errors and skipped mutations are excluded")
+    }
+}
+
+test "mutation report shows undefined score for empty results and is order independent" {
+    provide { std.sys.MemFs } {
+        let summary = write_mutation_report("/empty", [])?
+        assert summary.contains("0/0 killed")
+        assert std.sys.Fs.read_text("/empty/mutations.html")?.contains("<strong>—</strong>")
+        let a = MutationResult { file: "b", line: 2u64, decision: "x", status: "killed" }
+        let b = MutationResult { file: "a", line: 1u64, decision: "y", status: "survived" }
+        let _ = write_mutation_report("/one", [a.clone(), b.clone()])?
+        let _ = write_mutation_report("/two", [b, a])?
+        assert std.sys.Fs.read_text("/one/mutations.json")? == std.sys.Fs.read_text("/two/mutations.json")?
+        assert std.sys.Fs.read_text("/one/mutations.html")? == std.sys.Fs.read_text("/two/mutations.html")?
+    }
+}

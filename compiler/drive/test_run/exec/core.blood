@@ -248,6 +248,11 @@ fn k2_default_pass(c: K2Choice, o: blood.runner.TestObservation) -> bool {
 }
 
 struct K2TestHost {
+    coverage: bool = false
+    mutate: bool = false
+    mutation_limit: u64 = 0
+    batches: Vec<CoverageBatch> = []
+    coverage_error: str = ""
     db: str
     root: str
     dir: str
@@ -403,7 +408,7 @@ fn k2_live(owner: blood.store_v2.Session, pin: blood_core.PublishFence) -> bool 
 /// A direct test request may use a direct dev-image backend: never a listing, trace, guided
 /// search, replay, explicit VM, or LLVM-only Release/Guarded run.
 fn k2_direct_request(req: TestRequest) -> bool {
-    !req.list && !req.trace && (req.engine is .Auto | .Native) && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !(req.cases is .Search) && !(req.cases is .Replay)
+    req.coverage_dir == "" && !req.list && !req.trace && (req.engine is .Auto | .Native) && !req.release && !req.guard.enabled() && !req.sanitizer.is_enabled() && !(req.cases is .Search) && !(req.cases is .Replay)
 }
 
 /// Pure decision for whether a test invocation needs `CloseTarget.dev_image = true`.
@@ -485,6 +490,7 @@ fn k2_test_objs_cache_path(db: str, scratch: str, root: str, system: bool, froze
 }
 
 fn k2_test_objs_cache_dir(disk: blood.drive_core.Disk, h: K2TestHost, cold: bool) -> Option<str> needs { std.os.Libc } {
+    if h.coverage { return .Some("${h.dir}/instrument-${h.batches.len()}") }
     let .Some(dir) = k2_test_objs_cache_path(h.db, h.dir, h.root, disk.is_system(), h.frozen, cold) else { return .None }
     if (try std.os.mkdir_all(dir)) is .Ok(_) { .Some(dir) } else { .None }
 }
@@ -498,6 +504,7 @@ fn k2_test_objs_cache_dir(disk: blood.drive_core.Disk, h: K2TestHost, cold: bool
 /// `hc_open_safe_root_raw`; `$db/k2-objects` checks only its leaf with `checkout_text_real_dir`
 /// because `$db` may sit under `.blood`.
 fn k2_test_host_obj_cache(h: K2TestHost, cold: bool) -> Option<str> needs { std.sys.Fs } {
+    if h.coverage { return .None }
     if cold { return .None }
     if !h.frozen { return qv2_host_obj_cache_dir(false, false) }
     let raw = provide { std.os.Libc } { blood.drive_core.env_text("BLOOD_OBJ_CACHE") }
@@ -544,7 +551,7 @@ fn k2_test_std_archive_root(h: K2TestHost, cold: bool, sanitizer: compiler.Sanit
     }
 }
 
-fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: blood.query.ClosedBundle, t: blood.runner.SelectedTest, h: K2TestHost, cache_objs_dir: str, cold: bool, native: blood.emit.NativeLinkSpec, sources: Map<blood.link.UnitId, compiler.UnitSource>, scratch_dir: str, bin: str, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.Fault } {
+fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: blood.query.ClosedBundle, t: blood.runner.SelectedTest, mut h: K2TestHost, cache_objs_dir: str, cold: bool, move native: blood.emit.NativeLinkSpec, move sources: Map<blood.link.UnitId, compiler.UnitSource>, scratch_dir: str, bin: str, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs } fails { blood.drive_core.Fault } {
     if t.target != blood.drive_core.host_target_triple() || !blood.runner.matches_selected_test(closed, t) || t.abi.vm_only() || t.engine is .Auto | .Vm {
         fail blood.drive_core.build_fault_word(.Lower, t.name, "invalid selected native dispatch", .Emit)
     }
@@ -552,6 +559,9 @@ fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: bloo
     // like a direct dev image's; under `--frozen` both live inside the intra-run scratch cache.
     let link_objs_dir = if cache_objs_dir != "" { cache_objs_dir.clone() } else { "$scratch_dir/c-objs" }
     let _ = try std.os.mkdir_all(link_objs_dir)
+    let batch: Option<CoverageBatch> = if h.coverage {
+        .Some(k2_prepare_coverage(closed, mut sources, mut native, h, scratch_dir, bin)?)
+    } else { .None }
     let cc_path = blood.drive_core.cc_program()
     let purpose: blood.drive_core.EmitPurpose = if t.engine is .Release { .Release } else { .Test }
     let receipts = blood.emit.ObjectReceipts.at(cache_objs_dir)
@@ -611,6 +621,7 @@ fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed: bloo
         blood.drive_core.record_item(mut prof, .Link, "link:${t.name}", link_ns, "$n_objs objs")
         blood.drive_core.RunProfile.exclude_observer_allocs(mut prof, a0, b0)
     }
+    if move batch is .Some(done) { h.batches.push(done) }
     if result.compiled > 0 && host_cache_access is .ReadWrite && host_cache is Option.Some(hc_dir) {
         host_cache_auto_prune_if_under(hc_dir)
     }
@@ -713,7 +724,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
             if t.target != blood.drive_core.host_target_triple() { fail HostRefusal { text: "cannot run a foreign native test" } }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
             let t0 = k2_obs_start(h, prof)
-            let o = blood.runner.observe_selected_native(t, h.policy, validated, blood.runner.NativeExec.Binary(bin))
+            let o = k2_observe_binary(mut h, t, validated, bin)
             k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "binary", true)
             o.cutover = cut.clone()
             return o
@@ -741,10 +752,10 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
     // when operating on a real non-frozen checkout, while keeping cold/frozen/SimFs scratch exact.
     let dir = blood.drive_core.scratch_work_dir("k2-test") ?? fail HostRefusal { text: "cannot create native scratch" }
     defer { std.os.remove_all(dir) ?? () }
-    let bin = "$dir/${blood.drive_core.runner_bin_name("selected", t.target)}"
+    let bin = if h.mutate { k2_mutation_binary(h) } else { "$dir/${blood.drive_core.runner_bin_name("selected", t.target)}" }
     let sources = k2_resolve_bundle_sources(mut disk, owner, pin, mut h, move bundle_sources)
     if k2_test_objs_cache_dir(disk, h, cold) is .Some(objs_dir) {
-        try { k2_emit_cached_test_binary(mut disk, move closed, t, h, objs_dir, cold, native, sources, dir, bin, mut prof, mut phase)? } catch {
+        try { k2_emit_cached_test_binary(mut disk, move closed, t, mut h, objs_dir, cold, move native, move sources, dir, bin, mut prof, mut phase)? } catch {
             f => fail HostRefusal { text: blood.diag.render_fault(f, .Compact) }
         }
     } else {
@@ -755,7 +766,7 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
     if !k2_live(owner, pin) { fail HostRefusal { text: "superseded before native dispatch" } }
     let _ = blood.drive_core.advance_span(mut prof, mut phase, .TestRun)
     let t0 = k2_obs_start(h, prof)
-    let o = blood.runner.observe_selected_native(t, h.policy, validated, blood.runner.NativeExec.Binary(bin))
+    let o = k2_observe_binary(mut h, t, validated, bin)
     k2_obs_finish(mut h, mut prof, t.name, o.stop, t0, "native", true)
     o.cutover = cutover
     o

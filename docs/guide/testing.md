@@ -41,6 +41,37 @@ test "rt" (seed: u64) { provide { std.sys.MemFs } { assert round_trip()? == "hi"
 
 No matching test exits `2`. Replay a flaky test by its `bt1_` token.
 
+## Native coverage and mutation testing
+
+```sh
+blood test --coverage
+blood test src/example_tests.blood --mutate --mutation-limit 50 --coverage-dir results
+```
+
+Both commands run fresh native development tests. Test targets, name filters, tags and
+`--timeout` apply. Keep VM-only tests, replay, explicit seed campaigns, sanitizers, release
+builds and snapshot updates separate. The default destination is `coverage/`.
+
+Open `index.html` for the source view. Use `coverage.json` or `lcov.info` in CI. The denominator
+covers executable source lines and branch arms in workspace code linked into the selected
+test binaries. It excludes test files, external packages and functions absent from those binaries.
+Counters record entry into a source line within each lowered basic block. Branches include
+conditional arms, switch cases and defaults, including decisions introduced by lowering.
+A line can be hit while an arm on that line remains untested.
+
+`--mutate` first collects coverage and requires a complete passing baseline. It then inverts
+one conditional branch at a time in the native executable and reruns the tests that reached it.
+Switches contribute coverage only. No source files change. Use isolated fixtures because
+a mutated test can repeat or change external effects. Each replay uses the test timeout.
+`--mutation-limit N` limits distinct covered mutants, with remaining candidates marked skipped.
+Without a limit all covered conditional branches are eligible.
+
+`mutations.html` and `mutations.json` distinguish killed, survived, uncovered, skipped, timeout,
+crash and error results. The score is killed divided by killed plus survived plus uncovered.
+Inspect incomplete outcomes and the limit before comparing scores. A survivor can also be
+equivalent for the tested inputs. The command keeps the baseline test verdict, with no minimum
+score imposed.
+
 ## `pkg/verify`
 
 ```blood

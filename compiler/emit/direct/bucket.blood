@@ -8,7 +8,7 @@ namespace blood.emit;
 @derive(bind.Pack)
 pub struct MirroredConst { sym: str, line: str }
 
-/// One missed `FnShard` bucket job packed into the worker-chunk `Frozen` slab.
+/// One missed `FnShard` bucket job moved or cloned into a shared-context worker wave.
 @derive(bind.Pack)
 pub struct DirectBucketJob {
     bucket: u8
@@ -78,6 +78,7 @@ priv fn emit_direct_leaf_pool_push(mut pool: DirectLeafPool, move leaf: WorkerDe
 priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> DirectWorkerCtx fails { EmitFault } {
     let target_str = table.target
     let emitter = table.emitter
+    let coverage = emit_coverage_emitter(emitter)
     let unchecked_bounds = table.unchecked_bounds
     let recoverable_handles = table.recoverable_handles
     let apple_objc = table.apple_objc
@@ -96,7 +97,10 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     let callee_by_id = Map.with_capacity<blood.link.UnitId, blood.link.CalleeAbi>(table.rt_callees.len() + table.callees.len())
     let failure_by_id = Map.with_capacity<blood.link.UnitId, blood.link.FailureSet>(n_fail)
     let rt_callee_ids = Set.new<blood.link.UnitId>()
-    for rc in move table.rt_callees { let rid = rc.id; rt_callee_ids.insert(rid); callee_by_id.insert(rid, rc) }
+    for rc in move table.rt_callees {
+        if coverage { rc.memory = compiler.FnMemory.Impure; rc.willreturn = false }
+        let rid = rc.id; rt_callee_ids.insert(rid); callee_by_id.insert(rid, rc)
+    }
     for cf in move table.rt_failures { blood.link.direct_env_register_failure_nominal(mut nominal_by_id, cf.failure); failure_by_id.insert(cf.id, cf.failure) }
     // Walk back-to-front so the last row per non-runtime UnitId wins for both ABI and failure
     // set, never leaving a superseded `Some(fs)` or its failure nominal when a later row is `None`.
@@ -104,6 +108,7 @@ priv fn emit_direct_worker_ctx_from_table(move table: EmitFrozenTable) -> Direct
     for _i in 0..callees_v.len() {
         let ce = callees_v.pop() ?? break
         if !rt_callee_ids.contains(ce.id) && !callee_by_id.contains(ce.id) {
+            if coverage { ce.abi.memory = compiler.FnMemory.Impure; ce.abi.willreturn = false }
             callee_by_id.insert(ce.id, ce.abi)
             if ce.failure is Option.Some(fs) { blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fs); failure_by_id.insert(ce.id, fs) }
         }
@@ -346,7 +351,7 @@ priv fn emit_direct_run_bucket_core(
         let Option.Some(dec) = std.mem.replace<Option<blood.link.DecodedClosed>>(mut dec_slots[idx], Option.None) else { continue }
         let ns_params = facts.never_static.get_cloned(ids[idx]) ?? 0u64
         let steps = blood.link.step_count_flag(dec, counted[idx])
-        let sub_idxs: Vec<u64> = if remaining_leaves > 0 && !counted[idx] && steps is compiler.StepCount.Off {
+        let sub_idxs: Vec<u64> = if !emit_coverage_emitter(ctx.emitter) && remaining_leaves > 0 && !counted[idx] && steps is compiler.StepCount.Off {
             let picked = emit_direct_pick_unit_leaf_idxs(ids[idx], dec.function, dec.refs, dec.types, ctx.env, kept, pool.calls, leaf_idx, skip_leaf_ids, rt_seeds.view_of())
             [kept[li] for li in picked]
         } else { [] }
