@@ -56,7 +56,7 @@ test "coverage source placement survives parallel native worker waves" {
         f.blocks[0].insts[0].origin = Option.Some(0u32)
         let u = ed_u64_fn_unit(name, 501u64 + i, f, [blood.UnitRef.Here], [Option.Some(hash)], [Option.Some(blood.link.DefRef.Unit { id: uid })])?
         u.source = Option.Some(ec_source(7u64 + i))
-        jobs.push(DirectBucketJob { bucket: i.to_u8(), spec_digest: ed_hash(600u64 + i), units: [u] })
+        jobs.push(DirectBucketJob { bucket: ShardBucket.body(i.to_u8()), spec_digest: ed_hash(600u64 + i), units: [u] })
     }
     let ctx = emit_direct_worker_ctx_from_table(move table)?
     let parallel = emit_direct_run_jobs(ctx, jobs.clone(), 4)?

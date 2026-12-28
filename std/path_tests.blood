@@ -104,6 +104,30 @@ test "path normalize and relative cover clean fast paths, dots, and shared escap
     assert std.path.relative("a", "../b") == "../../b"
 }
 
+test "relative returns an empty path when it would need an unknown directory name" {
+    assert std.path.relative("../b", "c/d") == ""
+    assert std.path.relative("..", "b") == ""
+    assert std.path.relative("../x", "a") == ""
+    assert std.path.relative("../../x", "..") == ""
+    assert std.path.relative("..", ".") == ""
+    assert std.path.relative("a/../../x", "b/../c") == ""
+
+    // Shared parents cancel, and the target can still climb further.
+    assert std.path.relative("../../x", "../../y") == "../y"
+    assert std.path.relative("../x", "../../y") == "../../y"
+    assert std.path.relative("../x", "a/../../y") == "../y"
+    assert std.path.relative("/../x", "/y") == "../y"
+    assert std.path.relative("../x", "/y") == "/y"
+
+    let w = std.path.PathFlavor.Windows
+    assert std.path.relative_in(w, "..\\b", "c\\d") == ""
+    assert std.path.relative_in(w, "C:a/../../x", "c:y") == ""
+    assert std.path.relative_in(w, "C:..\\x", "c:../y") == "..\\y"
+    assert std.path.relative_in(w, "C:..\\x", "c:../../y") == "..\\..\\y"
+    assert std.path.relative_in(w, "C:\\..\\x", "c:/y") == "..\\y"
+    assert std.path.relative_in(w, "C:..\\x", "D:a/../y") == "D:y"
+}
+
 test "ResolveWalk walks components, resets on absolute symlink, and fails ELOOP past MAX_SYMLINKS" {
     let empty: std.path.ResolveWalk = std.path.resolve_start("", "")
     assert std.path.resolve_next(mut empty) is Option.None
@@ -193,6 +217,7 @@ priv fn ref_relative(base: str, path: str) -> str {
     let t: Vec<str> = ref_fold(target, ba)
     let c: u64 = 0u64
     while c < b.len() && c < t.len() && b[c] == t[c] { c = c + 1u64 }
+    if c < b.len() && b[c] == ".." { return "" }
     ref_join(false, t, c, b.len() - c)
 }
 
@@ -619,6 +644,42 @@ test "Windows containment refuses both spellings of the current-drive root" {
     assert std.path.is_under_in(win, "\\base\\child", "/base")
 }
 
+test "Windows containment accepts bare drive-relative bases without a separator" {
+    let win = std.path.PathFlavor.Windows
+    assert std.path.is_under_in(win, "C:foo", "C:")
+    assert std.path.is_under_in(win, "C:foo\\bar", "C:")
+    assert std.path.is_under_in(win, "C:foo/bar", "C:")
+    assert std.path.is_under_in(win, "c:foo", "C:")
+    assert std.path.is_under_in(win, "C:foo", "c:")
+    assert std.path.is_under_in(win, "C:foo\\", "C:")
+    assert std.path.is_under_in(win, std.path.join_in(win, "C:", "foo"), "C:")
+    // Textual-only contract: does not resolve `.` or `..`, matching `C:a` bases.
+    assert std.path.is_under_in(win, "C:..", "C:")
+    assert std.path.is_under_in(win, "C:..\\foo", "C:")
+    assert std.path.is_under_in(win, "C:.", "C:")
+    assert std.path.is_under_in(win, "C:foo\\..\\bar", "C:")
+    // Self, different prefix kind, different drive, and non-bare drive-relative boundaries.
+    assert !std.path.is_under_in(win, "C:", "C:")
+    assert !std.path.is_under_in(win, "c:", "C:")
+    assert !std.path.is_under_in(win, "C:\\foo", "C:")
+    assert !std.path.is_under_in(win, "C:/foo", "C:")
+    assert !std.path.is_under_in(win, "C:\\", "C:")
+    assert !std.path.is_under_in(win, "C:/", "C:")
+    assert !std.path.is_under_in(win, "C:foo", "C:\\")
+    assert !std.path.is_under_in(win, "C:foo", "C:/")
+    assert !std.path.is_under_in(win, "D:foo", "C:")
+    assert !std.path.is_under_in(win, "foo", "C:")
+    assert !std.path.is_under_in(win, "\\foo", "C:")
+    assert !std.path.is_under_in(win, "\\\\?\\C:\\foo", "C:")
+    assert !std.path.is_under_in(win, "\\\\?\\C:foo", "C:")
+    assert !std.path.is_under_in(win, "C:foo", "C:f")
+    assert !std.path.is_under_in(win, "C:foo", "C:f\\")
+    assert std.path.is_under_in(win, "C:f\\x", "C:f")
+    assert std.path.is_under_in(win, "C:f\\x", "C:f\\")
+    assert !std.path.is_under_in(win, "C:f\\", "C:f")
+    assert !std.path.is_under_in(win, "1:foo", "1:")
+}
+
 test "POSIX is_under_in trims trailing separators on dir while preserving root and rejecting self" {
     let px: std.path.PathFlavor = std.path.PathFlavor.Posix
 
@@ -945,7 +1006,9 @@ test "with_extension and with_extension_in replace, add, strip, and honor POSIX/
     let wn = std.path.PathFlavor.Windows
     // Inline SSO path (<= 23 bytes) stays zero-alloc.
     assert with_extension_sso_probe("a/b.txt", "rs")? == "a/b.rs"
+    assert with_extension_sso_probe("a/b.txt", ".rs")? == "a/b.rs"
     assert with_extension_sso_probe("a/b.txt", "")? == "a/b"
+    assert with_extension_sso_probe("a/b.txt", ".")? == "a/b"
 
     let posix_cases: [(str, str, str)] = [
         ("foo.txt", "rs", "foo.rs"),
@@ -964,9 +1027,18 @@ test "with_extension and with_extension_in replace, add, strip, and honor POSIX/
         (".bashrc", "", ".bashrc"),
         ("/dir/.env.local", "prod", "/dir/.env.prod"),
         ("/dir/.env.local", "", "/dir/.env"),
-        ("foo.txt", ".rs", "foo..rs"),
+        ("foo.txt", ".rs", "foo.rs"),
+        ("a.txt", ".md", "a.md"),
+        ("foo", ".rs", "foo.rs"),
+        (".bashrc", ".bak", ".bashrc.bak"),
+        ("/dir/.env.local", ".", "/dir/.env"),
+        ("foo.txt", ".", "foo"),
+        ("foo.txt", "..rs", "foo..rs"),
+        ("foo.txt", ".tar.gz", "foo.tar.gz"),
         // Heap path (> 23 bytes).
         ("/very/long/directory/name/file.blood", "o", "/very/long/directory/name/file.o"),
+        ("/very/long/directory/name/file.blood", ".o", "/very/long/directory/name/file.o"),
+        ("/very/long/directory/name/file.blood", ".", "/very/long/directory/name/file"),
         ("/very/long/directory/name/file.blood", "", "/very/long/directory/name/file"),
         ("/very/long/directory/name/file", "tar.zst", "/very/long/directory/name/file.tar.zst"),
         // Backslash is an ordinary filename character on POSIX.
@@ -980,6 +1052,7 @@ test "with_extension and with_extension_in replace, add, strip, and honor POSIX/
 
     let win_cases: [(str, str, str)] = [
         ("C:\\dir\\foo.txt", "rs", "C:\\dir\\foo.rs"),
+        ("C:\\dir\\foo.txt", ".rs", "C:\\dir\\foo.rs"),
         ("C:\\dir\\foo.txt", "", "C:\\dir\\foo"),
         ("C:\\dir.d\\foo", "rs", "C:\\dir.d\\foo.rs"),
         ("C:/dir.d/foo", "rs", "C:/dir.d/foo.rs"),
@@ -1194,4 +1267,27 @@ test "DOS device UNC paths parse as Device roots covering server and share" {
     assert wp3.kind is std.path.WinPrefixKind.Device
     assert wp3.root_end == p3.len() && wp3.prefix_end == 17u64
     assert_win_mkdir_root(p3)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_is_normalized_no_alloc(p: str) -> bool {
+    std.path.is_normalized(p)
+}
+
+test "is_normalized matches normalize(p) == p across scalar, SWAR, and SIMD lengths" {
+    let cases: [str; 31] = [
+        "", ".", "..", "../..", "../a", "..//a", "../.", "./a", "...", ".a",
+        "/", "//", "/.", "/..", "/...", "/a", "/a/", "/a//b", "/a/.b", "/a/.", "/a/..",
+        "/1234567", "/12345//", "/12345678901234", "/123456789012/.",
+        "/123456789012345", "/1234567890123456", "/12345678901234//6",
+        "/0123456789abcdef/0123456789abc", "/0123456789abcdef/0123456789abcd",
+        "/0123456789abcdef/0123456789ab/..",
+    ]
+    for p in cases {
+        assert check_is_normalized_no_alloc(p) == (std.path.normalize(p) == p)
+    }
+    assert check_is_normalized_no_alloc("/")
+    assert check_is_normalized_no_alloc("/usr/include/x86_64-linux-gnu/.cache/bits/types.h")
+    assert !check_is_normalized_no_alloc("/usr/include/x86_64-linux-gnu//bits/types.h")
+    assert !check_is_normalized_no_alloc("")
 }

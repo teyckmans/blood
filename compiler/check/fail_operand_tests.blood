@@ -1,13 +1,9 @@
 /// The one rule for what a failure can come from: a written call — a def call or a closure
 /// call — while each postfix answers anything else its own way (`??` reads an Option, `try`
 /// and `?` refuse). A closure that forwards failures raises the forwarded marker, so `?`
-/// propagates it and the catch-building sites name the closure gap, exactly as try-catch
-/// arms already do. The `?` and `??` rows are whole source programs through the real parse,
-/// resolve and check doors. The `try` rows are pinned one level down, by hand on the check
-/// fixtures: a source `try` is answered at the open seal unless the standard Result nominal
-/// is in scope, which the bare test door cannot name (call_closure_undeclared_spec pins its
-/// boundary the same way), so those rows drive `fail_value` with the operand the checker
-/// sees and the wrapper sig the seal demands.
+/// propagates it and exhaustive handlers reject the open row. The `?`, `??` and `try ... catch`
+/// tests parse, resolve and check whole programs. A standalone `try` needs the standard
+/// Result type, so those tests call `fail_value` with a fixture that supplies its signature.
 namespace blood.check;
 
 priv fn fo_check(text: str) fails { blood.Rejected, blood.Unsupported } {
@@ -51,7 +47,19 @@ test "a forwarding closure call propagates through ?" {
     fo_check("fn g(cb: || -> u64 fails E) -> u64 fails E { cb()? }")?
 }
 
-test "a forwarding closure call under try is the closure gap" {
+test "a catch-all cannot handle an open callback failure row" {
+    let src = "fn first_ok<T>(fallback: T, f: () -> T from {} fails E) -> bool { try { let _ = f()?; true } catch { _ => false } }"
+    assert try { fo_check(src)?; false } catch {
+        blood.Rejected { diags } => {
+            let message = blood.drive_core.diag_row_message(blood.drive_core.diag_row(blood.drive.Why.Rejected { diags }, blood.drive_core.slot_names_of(Option<blood.Presentation>.None)))
+            message.contains("unhandled_failure") && message.contains("open callback failure row") && !message.contains("a closure or function can be stored")
+                && message.contains("`?`") && message.contains("`Result<T, F>`")
+        }
+        _ => ?
+    }
+}
+
+test "a forwarding closure call under try reports the open failure row" {
     let env = fo_try_env(true)
     let s = fx_state(env)
     s.param_count = 1
@@ -61,12 +69,12 @@ test "a forwarding closure call under try is the closure gap" {
     assert try {
         fail_value(env, mut s, Request { expr: fx_e(0), scope: [], ctx: ordinary(Option.None, blood.Site.Whole) }, fx_e(2), std.meta.OnFail.Result { result: std.meta.Ty { id: 0 } })?
         false
-    } catch { blood.Unsupported { site, feature } => feature is blood.Feature.Closure && fx_site_is(site, 0), _ => ? }
+    } catch { blood.Rejected { diags } => diags[0].code is blood.Code.UnhandledFailure && fx_site_is(diags[0].site, 0), _ => ? }
 }
 
-test "a forwarding closure call under ?? is the closure gap" {
+test "a forwarding closure call under ?? reports the open failure row" {
     assert try { fo_check("fn g(cb: || -> u64 fails E) -> u64 fails E { cb() ?? 0u64 }")?; false } catch {
-        blood.Unsupported { feature } => feature is blood.Feature.Closure, _ => ? }
+        blood.Rejected { diags } => diags[0].code is blood.Code.UnhandledFailure, _ => ? }
 }
 
 test "? on an infallible closure call refuses as no failure to propagate" {
@@ -134,5 +142,44 @@ test "checker catch refusal embeds the resolved error name" {
             ok && message == "rejected non_exhaustive_match: this `catch` does not cover every case of `DiskErr` — handle the remaining cases, or add `_ => ?` to pass them on"
         }
         _ => ?
+    }
+}
+
+test "try into Option or sealed Result rejects view payloads with type_mismatch" {
+    let hdr = "namespace ce\nstruct E {}\nstruct E2 {}\ntype Pos = u64 where self > 0\ntype NonEmpty = str where self.len > 0\nfn fa(b: bool) fails { E } { if b { fail E {} } }\nfn fb(b: bool) fails { E2 } { if b { fail E2 {} } }\n"
+    for (sig, call, body) in [
+        ("v: view Pos", "let x: Pos = 1; bad(x)", "let o: Option<u64> = (try { fa(false)?; fb(false)?; v }).ok(); let _ = o; 0u64"),
+        ("v: view u64", "let x = 1u64; bad(x)", "let o: Option<u64> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view str", "let x = \"a\"; bad(x)", "let o: Option<str> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view Pos", "let x: Pos = 1; bad(x)", "let o: Option<u64> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view NonEmpty", "let x: Option<NonEmpty> = .None; if x is .Some(n) { bad(n) } else { 0u64 }", "let o: Option<str> = try { fa(false)?; v }; let _ = o; 0u64"),
+        ("v: view Pos", "let x: Pos = 1; bad(x)", "let o: Option<Pos> = try { fa(false)?; v }; let _ = o; 0u64"),
+    ] {
+        assert ce_owned_status("${hdr}fn bad(${sig}) -> u64 { ${body} }\npub fn entry() -> u64 { ${call} }", 0) == "rejected type_mismatch in ce.bad"
+    }
+    // Matching view Option, diverging body, and owned multi-failure .ok() still compile and run.
+    let ok_src = "${hdr}fn keep(v: view u64) -> u64 { let o: Option<view u64> = try { fa(false)?; v }; if o is .Some(_) { 1u64 } else { 0u64 } }\npub fn entry() -> u64 { let x = 7u64; let p: Pos = 4; let d: Option<u64> = try { fail E {} }; let m: Option<u64> = (try { fa(false)?; fb(false)?; p }).ok(); keep(x) + (if d is .None { 2u64 } else { 0u64 }) + (if m is .Some(n) { n } else { 0u64 }) }"
+    assert ce_owned_status(ok_src, 0) == "ok 7"
+    // Sealed Result<T, E> (ResultTarget.Closed) rejects view ok payloads and view error slots.
+    let seal_hdr = "namespace std\nenum Result<T, E> { Ok { value: T }, Err { error: E } }\nstruct E {}\ntype Pos = u64 where self > 0\nfn fa() fails { E } { fail E {} }\n"
+    for item in [
+        "fn f(v: view u64) -> u64 { let r: std.Result<u64, E> = try { fa()?; v }; 0u64 }",
+        "fn f(v: view Pos) -> u64 { let r: std.Result<u64, E> = try { fa()?; v }; 0u64 }",
+        "fn f() -> u64 { let r: std.Result<u64, view E> = try { fa()?; 1u64 }; 0u64 }",
+    ] {
+        let env = blood.Sigs.empty()
+        let def = seal_draft_last("${seal_hdr}${item}", mut env)?.def
+        let patched = false
+        for i in 0..def.exprs.len() {
+            if def.exprs[i] is .Let { ty, value, .. } && def.exprs[value.id] is .FailValue { value: inner, on_fail: .Result } {
+                def.exprs[value.id] = .FailValue { value: inner, on_fail: .Result { result: ty } }
+                patched = true
+            }
+        }
+        assert patched
+        assert try { let _ = check(blood.Draft { def, open: [] }, env, [])?; false } catch {
+            blood.Rejected { diags } => diags.len() != 0 && diags[0].code is blood.Code.TypeMismatch
+            _ => ?
+        }
     }
 }

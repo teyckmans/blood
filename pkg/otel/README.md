@@ -6,10 +6,10 @@ Zero `unsafe`, zero C FFI; builds on `std`, `pkg/proto`, and `pkg/http`.
 ## What is included
 
 - **Identifiers & context (`id.blood`)**:
-  - 128-bit `TraceId` (`hi`, `lo`) and 64-bit `SpanId` (`raw`) with big-endian binary and strict lowercase hex codecs.
-  - `TraceFlags` (`SAMPLED`, `RANDOM`), W3C `TraceState` (32-entry cap, vendor/tenant validation, update-to-front, delete), `SpanContext`, and fast SplitMix64 `IdGenerator` (`IdGenerator.from_random` seeded once from `std.sys.Random`, or deterministic `IdGenerator.seeded`).
+  - Reuses non-zero `std.log.TraceId`, `std.log.SpanId`, and `std.log.SpanContext` directly (no duplicate ID types or invalid-ID sentinels).
+  - `TRACE_FLAG_SAMPLED` (`0x01`) and `TRACE_FLAG_RANDOM` (`0x02`), W3C `TraceState` (32-entry cap, vendor/tenant validation, update-to-front, delete), always-valid `TraceContext` (`span` + `trace_state`), and fast SplitMix64 `IdGenerator` (`IdGenerator.from_random` seeded once from `std.sys.Random`, or deterministic `IdGenerator.seeded`).
 - **W3C propagation (`propagate.blood`)**:
-  - W3C Trace Context Level 1/2 `traceparent` (`parse_traceparent`, `parse_traceparent_bytes`, `format_traceparent`, `format_traceparent_into`, stack-only zero-alloc `format_traceparent_array`) and `tracestate` (`parse_tracestate`, `parse_tracestate_bytes`).
+  - W3C Trace Context `traceparent` delegated to `std.log.SpanContext` (`parse_traceparent`, `to_traceparent`, stack-only zero-alloc `to_traceparent_bytes`; version `00` preserves all 8 flag bits including `0x02`, future versions `01..=fe` mask flags to `0x01` per Level 1) and `tracestate` (`parse_tracestate`, `parse_tracestate_bytes`).
   - W3C Baggage (`Baggage`, `parse_baggage`, percent-encoding/decoding, properties, 180-entry / 8 KiB limits).
   - Direct `http.ClientHeaders` adapters (`inject_trace_context`, `extract_trace_context`, `inject_baggage`, `extract_baggage`) that read and write raw header bytes without intermediate string copies.
 - **Head-based sampling (`sampler.blood`)**:
@@ -34,7 +34,7 @@ let tracer: otel.Tracer = otel.Tracer.new(otel.TracerConfig {
 })?
 let batch: otel.BatchProcessor = otel.BatchProcessor.new(res, otel.BatchConfig.default())
 
-let parent: otel.SpanContext = otel.extract_trace_context(incoming_headers) ?? otel.SpanContext.invalid()
+let parent: Option<otel.TraceContext> = otel.extract_trace_context(incoming_headers)
 let span: otel.Span = tracer.start_now("POST /orders", .Server, parent)
 span.set_str("http.request.method", "POST")
 span.set_int("http.response.status_code", 201i64)
@@ -49,7 +49,7 @@ let _ = exporter.flush_batch(mut batch)?
 
 ## Capabilities
 
-- Production package declares `caps: [.Net]` (propagated from `pkg/http`). All pure ID, W3C propagation, sampling, span recording, batching, and OTLP protobuf/JSON codecs need no host services (`needs {}`).
+- Production package declares `caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]`; `pkg/http` needs all of them except `.Env`. All pure ID, W3C propagation, sampling, span recording, batching, and OTLP protobuf/JSON codecs need no host services (`needs {}`).
 - `IdGenerator.from_random` / `Tracer.new` need `std.sys.Random`; `start_now` / `finish_now` need `std.sys.Clock`; `from_env` / `resource_from_env` need `std.sys.Env`; `OtlpHttpExporter.export_*` / `flush_*` need `http.Client` and `std.sys.Clock`.
 
 ## Tests
@@ -69,7 +69,7 @@ blood test --release pkg/otel/
 
 - **Tracing only**: OTLP Metrics and Logs signals are not yet implemented.
 - **Transport**: OTLP/HTTP (`application/x-protobuf` and `application/json`, plain or gzip) only; OTLP/gRPC over `pkg/grpc` is out of scope for this package slice.
-- **Batch scheduling**: `BatchProcessor` and `SharedBatchProcessor` provide explicit `should_flush`, `take_batch`, `flush_batch`, `flush_all`, `flush_shared_batch`, and count-bounded `flush_shared_all` (caps work at `shared.len()` at entry so sustained concurrent producers cannot starve it; with a single drainer newer arrivals stay buffered for later flushes, while with multiple concurrent drainers it may consume newer arrivals up to that count cap) rather than spawning a hidden background thread; callers running periodic background export drive `SharedBatchProcessor` from their own `std.tasks` scope.
+- **Batch scheduling**: `BatchProcessor` and `SharedBatchProcessor` provide explicit `should_flush`, `take_batch`, `take_batch_into`, and `take_batch_up_to_into` primitives, while `OtlpHttpExporter` provides `flush_batch`, `flush_all`, `flush_shared_batch`, and count-bounded `flush_shared_all` (caps work at `shared.len()` at entry so sustained concurrent producers cannot starve it; with a single drainer newer arrivals stay buffered for later flushes, while with multiple concurrent drainers it may consume newer arrivals up to that count cap) rather than spawning a hidden background thread; callers running periodic background export drive `SharedBatchProcessor` from their own `std.tasks` scope.
 - **Retry & delivery semantics**: `OtlpHttpExporter` retries transient `POST` transport/timeout errors and `429`/`502`/`503`/`504` responses with bounded backoff. Because OTLP does not guarantee deduplication by `TraceId`/`SpanId`, retries provide best-effort at-least-once delivery and may duplicate spans if a collector processed an earlier attempt before failing. Any 2xx response—including `partialSuccess` with `rejectedSpans > 0`—is terminal and never retried.
 - **Propagation**: W3C Trace Context and W3C Baggage are supported; legacy B3 / Jaeger header formats are not included.
 - **Sampling**: Built-in head-based samplers (`AlwaysOn`, `AlwaysOff`, `TraceIdRatio`, `ParentBased`); dynamic trait-object custom samplers and tail-based sampling are not included.

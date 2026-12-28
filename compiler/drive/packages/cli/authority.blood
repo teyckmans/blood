@@ -51,15 +51,6 @@ priv struct PkgAuthorityErrJson {
     @std.Json(omit_empty: true) priv required: Vec<PkgAuthorityItemJson> = []
 }
 
-@derive(std.Json)
-priv struct PkgCliErrJson {
-    priv ok: bool
-    priv code: str
-    priv exit_code: u8
-    priv command: str
-    priv error: str
-}
-
 priv struct PkgAuthorityIssue {
     priv name: str
     priv manifest: str = ""
@@ -84,7 +75,7 @@ priv fn pkg_cli_member_manifest_path(dir: view str) -> str {
 
 priv fn pkg_cli_err(cmd: str, fmt: blood.diag.RenderFormat, why: str) -> blood.diag.Rendered {
     if fmt is blood.diag.RenderFormat.Json {
-        return blood.diag.Rendered.json(PkgCliErrJson {
+        return blood.diag.Rendered.json(PkgAuthorityErrJson {
             ok: false,
             code: "error",
             exit_code: 1u8,
@@ -123,6 +114,17 @@ priv fn pkg_cli_render_authority(cmd: str, fmt: blood.diag.RenderFormat, current
             required: items,
         }, PKG_EXIT_AUTHORITY_REQUIRED)
     }
+    let body = pkg_cli_format_authority_lines(current_manifest, issues, true)
+    let out = if body != "" {
+        "pkg: authority approval required (no files modified)\n$body\n"
+    } else {
+        "pkg: authority approval required (no files modified)\n"
+    }
+    let doc = Option.Some(pkg_build_authority_doc(cmd, current_manifest, issues))
+    blood.diag.Rendered { text: out, code: PKG_EXIT_AUTHORITY_REQUIRED, doc }
+}
+
+priv fn pkg_cli_format_authority_lines(current_manifest: view str, issues: Vec<PkgAuthorityIssue>, show_flags: bool) -> str {
     let direct_manifests = Set.new<str>()
     for it in issues {
         if it.direct && it.manifest != "" {
@@ -130,7 +132,7 @@ priv fn pkg_cli_render_authority(cmd: str, fmt: blood.diag.RenderFormat, current
         }
     }
     let show_all_manifests = direct_manifests.len() > 1u64
-    let out = "pkg: authority approval required (no files modified)\n"
+    let lines: Vec<str> = []
     for it in issues {
         let kind = if it.direct { "direct" } else { "transitive" }
         let scope = if it.test_only { " [test]" } else { "" }
@@ -152,17 +154,17 @@ priv fn pkg_cli_render_authority(cmd: str, fmt: blood.diag.RenderFormat, current
             reqs.push("allow_callbacks: [${std.text.join(quoted, ", ")}]")
         }
         let req_text = if reqs.len() > 0 { std.text.join(reqs, ", ") } else { "explicit approval" }
-        out.push("  $kind dependency '${it.name}'$scope$in_file$esc$via_part requires $req_text\n")
+        lines.push("  $kind dependency '${it.name}'$scope$in_file$esc$via_part requires $req_text")
         if it.snippet.starts_with("Dep {") {
-            out.push("    manifest: ${it.snippet}\n")
-            if it.cli_flags != "" {
-                out.push("    flags:    ${it.cli_flags}\n")
+            lines.push("    manifest: ${it.snippet}")
+            if show_flags && it.cli_flags != "" {
+                lines.push("    flags:    ${it.cli_flags}")
             }
         } else {
-            out.push("    grants:   ${it.snippet}\n")
+            lines.push("    grants:   ${it.snippet}")
         }
     }
-    blood.diag.Rendered { text: out, code: PKG_EXIT_AUTHORITY_REQUIRED }
+    std.text.join(lines, "\n")
 }
 
 /// Whether `dep_name` is a direct external `test_deps` entry of `root` and not in its production
@@ -180,6 +182,7 @@ priv fn pkg_cli_root_direct_test_dep(root: blood.drive_core.PackageManifest, dep
 priv fn pkg_cli_check_root_ceiling(edited_root: blood.drive_core.PackageManifest, dep_name: str, test_only: bool, need_caps: Vec<blood.drive_core.Cap>) fails { PkgFault } {
     let Option.Some(own_caps) = edited_root.caps else { return }
     let test_dep = test_only && pkg_cli_root_direct_test_dep(edited_root, dep_name)
+    let over: Vec<str> = []
     for c in need_caps {
         if !own_caps.contains(c) {
             let in_test_caps = test_dep && (match edited_root.test_caps {
@@ -187,14 +190,30 @@ priv fn pkg_cli_check_root_ceiling(edited_root: blood.drive_core.PackageManifest
                 Option.None => false,
             })
             if !in_test_caps {
-                let ceiling = if test_dep { "caps/test_caps" } else { "caps" }
                 let word = blood.drive_core.pkg_cap_word(c)
-                fail PkgFault {
-                    why: "package.blood: cannot grant '$dep_name' capability '.$word': package '${edited_root.name}' own $ceiling ceiling does not include '.$word'",
-                }
+                if !over.contains(word) { over.push(word) }
             }
         }
     }
+    if over.len() > 0 {
+        let ceiling = if test_dep { "caps/test_caps" } else { "caps" }
+        let noun = if over.len() == 1u64 { "capability" } else { "capabilities" }
+        let listed = if over.len() == 1u64 { "'.${over[0]}'" } else { std.text.join([".$w" for w in over], ", ") }
+        fail PkgFault {
+            why: "package.blood: cannot grant '$dep_name' $noun $listed: package '${edited_root.name}' own $ceiling ceiling does not include $listed",
+        }
+    }
+}
+
+/// Root's own ceiling applies when a dependency has no direct edge in scope (transitive `Grant`
+/// approval, including prod-reachable overlap of a `test_deps` edge) or when the root manifest
+/// itself declares that direct edge.
+priv fn pkg_cli_needs_root_ceiling(scoped_edges: [PkgScopedEdge]) -> bool {
+    if scoped_edges.len() == 0 { return true }
+    for se in scoped_edges {
+        if se.manifest == "package.blood" { return true }
+    }
+    false
 }
 
 priv fn pkg_cli_check_member_ceilings(
@@ -444,7 +463,6 @@ priv fn pkg_cli_edge_issues(
 }
 
 priv fn pkg_cli_external_ffi_summary(
-    ws_root: str,
     cache: str,
     lock: blood.drive_core.PackageLock,
     roots: Vec<str>,
@@ -460,7 +478,7 @@ priv fn pkg_cli_external_ffi_summary(
         if !seen.insert_str_view(name) { continue }
         let Option.Some(d) = pkg_locked_by_name(lock, name) else { continue }
         if d.allow_ffi && first_locked == "" { first_locked = d.name.clone() }
-        if pkg_cli_offline_manifest(ws_root, cache, d.hash) is Option.Some((_, m)) {
+        if pkg_cli_offline_manifest(cache, d.hash) is .Some((_, m)) {
             if m.ffi is Option.Some(ffi) {
                 return Option.Some("${d.name}: ${blood.drive_core.pkg_ffi_summary(ffi)}")
             }
@@ -477,7 +495,6 @@ priv fn pkg_cli_external_ffi_summary(
 
 priv fn pkg_cli_issues_from_local(
     deficits: Vec<blood.drive_core.PkgLocalDeficit>,
-    ws_root: str,
     cache: str,
     lock: blood.drive_core.PackageLock,
     target_manifest: str,
@@ -492,7 +509,7 @@ priv fn pkg_cli_issues_from_local(
         let base_summary = if !d.missing_ffi {
             ""
         } else if d.ffi_external_deps.len() > 0 {
-            let ext_sum = pkg_cli_external_ffi_summary(ws_root, cache, lock, d.ffi_external_deps) ?? d.ffi_summary.clone()
+            let ext_sum = pkg_cli_external_ffi_summary(cache, lock, d.ffi_external_deps) ?? d.ffi_summary.clone()
             if d.has_local_ffi && d.ffi_summary != "" && d.ffi_summary != ext_sum {
                 "${d.ffi_summary}; $ext_sum"
             } else {
@@ -539,10 +556,12 @@ priv fn pkg_cli_issues_from_locked_deficit(
     let need_caps = pkg_sort_caps(def.caps)
     let need_cbs = blood.drive_core.lock_names_sorted(def.callbacks)
     let need_ffi = def.allow_ffi || need_cbs.len() > 0
-    pkg_cli_check_root_ceiling(edited_root, d.name, d.test_only, need_caps)?
-    pkg_cli_check_member_ceilings(local_members, d.name, need_caps)?
     let grant_root = blood.drive_core.pkg_root_for(edited_root, d.test_only)
     let scoped_edges = pkg_cli_scoped_edges(local_members, d.name, d.test_only)
+    if pkg_cli_needs_root_ceiling(scoped_edges) {
+        pkg_cli_check_root_ceiling(edited_root, d.name, d.test_only, need_caps)?
+    }
+    pkg_cli_check_member_ceilings(local_members, d.name, need_caps)?
     let total_check_caps: Vec<blood.drive_core.Cap> = []
     pkg_merge_caps(mut total_check_caps, d.caps)
     pkg_merge_caps(mut total_check_caps, need_caps)
@@ -656,9 +675,10 @@ priv fn pkg_cli_collect_authority(
     selected_found: Vec<blood.drive_core.PkgFound>,
     local_members: Vec<blood.drive_core.PkgFound>,
     res_deficits: Vec<blood.drive_core.PkgAuthorityDeficit>,
+    access: blood.host.CacheAccess = .ReadOnly,
 ) -> Vec<PkgAuthorityIssue> needs { std.os.Libc } fails { PkgFault } {
     let issues: Vec<PkgAuthorityIssue> = []
-    let symbols = pkg_locked_symbols_cache()
+    let symbols: Option<(str, blood.Hash)> = if access is .ReadWrite { pkg_locked_symbols_cache(cache) } else { .None }
     let prod_names = Set.new<str>()
     for ld in lock.deps {
         if !ld.test_only { let _ = prod_names.insert_str_view(ld.name) }
@@ -741,7 +761,9 @@ priv fn pkg_cli_collect_authority(
         need_cbs = blood.drive_core.lock_names_sorted(need_cbs)
         if need_cbs.len() > 0 { need_ffi = true }
 
-        pkg_cli_check_root_ceiling(edited_root, d.name, d.test_only, need_caps)?
+        if pkg_cli_needs_root_ceiling(scoped_edges) {
+            pkg_cli_check_root_ceiling(edited_root, d.name, d.test_only, need_caps)?
+        }
         pkg_cli_check_member_ceilings(local_members, d.name, member_need_caps)?
 
         let check_caps: Vec<blood.drive_core.Cap> = need_caps.clone()

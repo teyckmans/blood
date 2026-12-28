@@ -1,23 +1,20 @@
 name: Compiler release archives
 run-name: "${{ github.event_name == 'workflow_dispatch' && inputs.publish && format('Compiler release publish {0}', inputs.tag || '(missing tag)') || (github.event_name == 'workflow_dispatch' && 'Compiler release check' || format('Compiler release: {0}', github.event.pull_request.title)) }}"
 
-# Builds, gates, and (on explicit workflow_dispatch from main with publish=true) publishes
+# Builds, gates, and (on explicit workflow_dispatch from dev/production with publish=true) publishes
 # immutable Linux x86_64, Linux arm64 (cross-compiled from Linux x86_64 unless
-# include_linux_arm64=false), and macOS arm64 compiler archives from this checkout (plus an optional
-# experimental Windows x86_64 ZIP staged from a verified windows.yml cold_bootstrap run at the
-# same commit), then opens a 1-file PR updating .github/release/seed.json for /.github/ CODEOWNERS
-# approval.
+# include_linux_arm64=false), macOS arm64, and Windows x86_64 (experimental in 0.x, built via
+# windows.yml cold-bootstrap unless include_windows=false) compiler archives from this checkout,
+# then opens a 1-file PR updating .github/release/seed.json for /.github/ CODEOWNERS approval.
 #
 #   pull_request                 builds, gates and uploads Actions artifacts only (no publish)
 #   workflow_dispatch            publish=false (default) builds and gates artifacts only;
-#                                publish=true with tag=v<BLOOD_VERSION> on main publishes the
-#                                immutable GitHub release and optionally opens ci/seed-v<version>.
-#                                Set include_windows=true with windows_artifact_run=<run-id> to
-#                                include blood-<ver>-windows-x86_64.zip (experimental in 0.x) and
-#                                its SHA256SUMS.txt entry before publishing the immutable draft.
+#                                publish=true with tag=v<BLOOD_VERSION> on dev/production publishes
+#                                the immutable GitHub release and optionally opens ci/seed-v<version>.
+#                                Pass include_windows=false to omit blood-<ver>-windows-x86_64.zip.
 #
-# Build jobs run repository code with read-only permissions (contents: read; plan and windows also
-# take actions: read to inspect and download the same-commit windows.yml artifact) and no
+# Build jobs run repository code with read-only permissions (contents: read; plan also takes
+# actions: read to inspect prior BINSEC/Rel receipts) and no
 # environment, secrets, id-token or shared caches. They report their archive and SHA256SUMS.txt
 # digests as job outputs. The `publish` and `seed-pr` jobs run in the `release` environment
 # (restricted to main), sparse-check out only .github/release/ at github.sha, run only those
@@ -27,23 +24,26 @@ run-name: "${{ github.event_name == 'workflow_dispatch' && inputs.publish && for
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/release/compiler-*.sh
       - .github/release/lib.sh
       - .github/release/seed.json
       - .github/release/seed.sh
       - .github/workflows/compiler-release.yml
+      - .github/workflows/windows.yml
       - apps/bdev/package.blood
       - compiler/drive_core/link_policy.blood
-      - compiler/drive_core/link_policy_tests.blood
       - compiler/ir/version.blood
       - compiler/llvm/crypto/**
+      - "!compiler/llvm/crypto/**/*_tests.blood"
       - releases/pending/**
       - tools/bootstrap-members.txt
       - tools/build-linux-compiler-release.sh
       - tools/check-packaged-std.sh
       - tools/check-release-tarball.sh
       - tools/check-release-tarball-test.sh
+      - tools/install/package-windows.ps1
       - tools/linux-glibc228-compat.c
       - tools/prepare-almalinux8-sysroot.sh
       - tools/smoke-linux-compiler-release.sh
@@ -74,17 +74,12 @@ on:
         required: false
         default: true
       include_windows:
-        description: "Include experimental Windows x86_64 ZIP from a verified windows.yml cold_bootstrap run"
+        description: "Include Windows x86_64 (experimental in 0.x) compiler archive"
         type: boolean
         required: false
-        default: false
-      windows_artifact_run:
-        description: "Actions run ID of a successful windows.yml cold_bootstrap at release_sha (required when include_windows is true)"
-        type: string
-        required: false
-        default: ""
+        default: true
       release_sha:
-        description: "Optional 40-hex ancestor commit SHA on this ref to release (default: HEAD; lets windows.yml finish without freezing main)"
+        description: "Optional 40-hex ancestor commit SHA on this ref to release (default: HEAD)"
         type: string
         required: false
         default: ""
@@ -134,7 +129,7 @@ env:
 jobs:
   plan:
     name: Plan compiler release
-    if: github.event_name != 'workflow_dispatch' || inputs.mirror_tag == ''
+    if: (github.event_name != 'workflow_dispatch' || inputs.mirror_tag == '') && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -149,7 +144,6 @@ jobs:
       open_seed_pr: ${{ steps.plan.outputs.open_seed_pr }}
       include_linux_arm64: ${{ steps.plan.outputs.include_linux_arm64 }}
       include_windows: ${{ steps.plan.outputs.include_windows }}
-      windows_artifact_run: ${{ steps.plan.outputs.windows_artifact_run }}
       binsec_run: ${{ steps.binsec_plan.outputs.run }}
       binsec_base_sha: ${{ steps.binsec_plan.outputs.base_sha }}
       binsec_base_run_id: ${{ steps.binsec_plan.outputs.base_run_id }}
@@ -161,17 +155,18 @@ jobs:
           sparse-checkout: |
             .github/release
             compiler/ir
-            releases/pending
+            releases
+            skills/blood
       - id: plan
         name: Validate release plan and immutability
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_REPO_PRIVATE: ${{ toJSON(github.event.repository.private) }}
           INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_OPEN_SEED_PR: ${{ inputs.open_seed_pr }}
           INPUT_INCLUDE_LINUX_ARM64: ${{ github.event_name == 'workflow_dispatch' && (inputs.include_linux_arm64 && 'true' || 'false') || 'true' }}
-          INPUT_INCLUDE_WINDOWS: ${{ inputs.include_windows }}
-          INPUT_WINDOWS_ARTIFACT_RUN: ${{ inputs.windows_artifact_run }}
+          INPUT_INCLUDE_WINDOWS: ${{ github.event_name == 'workflow_dispatch' && (inputs.include_windows && 'true' || 'false') || 'true' }}
           INPUT_RELEASE_SHA: ${{ inputs.release_sha }}
           INITIAL_RELEASE: ${{ inputs.initial_release && 'true' || 'false' }}
         run: |
@@ -777,7 +772,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/blood-apt
-          key: blood-apt-llvm23-ubuntu2404-v1
+          key: blood-apt-llvm23-ubuntu2404-v2
       - name: Install clang-23 (native comptime)
         env:
           APT_OUTCOME: ${{ steps.restore-apt.outcome }}
@@ -819,6 +814,8 @@ jobs:
           rm -rf "$unpack"
           mkdir -p "$unpack"
           tar -xzf "$scratch"/dist/blood-*-linux-x86_64.tar.gz -C "$unpack"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$unpack/share/skill/SKILL.md"
           [ -x /usr/bin/time ] || { sudo apt-get update -qq && sudo apt-get install -yqq --no-install-recommends time; }
           sh tools/smoke-real-pkg.sh "$unpack/blood" pkg/toml 2>&1 | tee "$scratch/logs/real-pkg.log"
 
@@ -904,7 +901,7 @@ jobs:
 
   linux-arm64:
     name: Linux arm64 compiler archive
-    needs: [plan, build]
+    needs: [plan]
     if: needs.plan.outputs.include_linux_arm64 == 'true'
     runs-on: blacksmith-32vcpu-ubuntu-2404
     timeout-minutes: 90
@@ -917,45 +914,15 @@ jobs:
           ref: ${{ needs.plan.outputs.release_sha }}
           persist-credentials: false
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: blood-linux-x86_64-release
-          path: ${{ runner.temp }}/linux-release
-
-      - name: Verify host Linux x86_64 compiler digest and unpack
+      - name: Fetch the pinned Linux Blood seed
         env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          MANIFEST_DIGEST: ${{ needs.build.outputs.manifest_digest }}
-          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          . .github/release/lib.sh
-          is_semver "$VERSION" || die "Invalid version: '$VERSION'."
-          is_sha256 "$MANIFEST_DIGEST" || die "Invalid manifest digest."
-          is_sha256 "$ARCHIVE_SHA256" || die "Invalid archive digest."
-          dir="$RUNNER_TEMP/linux-release"
-          archive="blood-${VERSION}-linux-x86_64.tar.gz"
-          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
-          actual_list=$(cd "$dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
-          [ "$actual_list" = "$expected_list" ] || die "Unexpected files in linux release artifact."
-          [ -f "$dir/SHA256SUMS.txt" ] && [ ! -L "$dir/SHA256SUMS.txt" ] || die "SHA256SUMS.txt is not a regular file."
-          [ -f "$dir/$archive" ] && [ ! -L "$dir/$archive" ] || die "$archive is not a regular file."
-          [ "$(sha256_of "$dir/SHA256SUMS.txt")" = "$MANIFEST_DIGEST" ] || die "SHA256SUMS.txt digest mismatch."
-          cmp -s "$dir/SHA256SUMS.txt" <(printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive") || die "SHA256SUMS.txt entry mismatch."
-          [ "$(sha256_of "$dir/$archive")" = "$ARCHIVE_SHA256" ] || die "$archive digest mismatch."
-          (cd "$dir" && sha256_check SHA256SUMS.txt) || die "Checksum verification failed."
           scratch="$RUNNER_TEMP/compiler-release-arm64"
-          unpack="$scratch/host-blood"
-          if [ -d "$unpack" ]; then chmod -R u+rwX "$unpack" 2>/dev/null || true; fi
-          rm -rf "$unpack"
-          mkdir -p "$unpack" "$scratch/logs" "$scratch/tmp"
-          tar -xzf "$dir/$archive" -C "$unpack"
-          if [ -d "$unpack/std-store" ] && [ ! -L "$unpack/std-store" ]; then
-            chmod -R u+rwX "$unpack/std-store"
-          fi
-          [ -f "$unpack/blood" ] && [ ! -L "$unpack/blood" ] || die "Missing host blood binary."
-          [ -f "$unpack/blood-dev" ] && [ ! -L "$unpack/blood-dev" ] || die "Missing host blood-dev binary."
-          chmod +x "$unpack/blood" "$unpack/blood-dev"
+          mkdir -p "$scratch/logs" "$scratch/tmp"
+          env -u GITHUB_PATH RUNNER_TEMP="$scratch" .github/release/seed.sh linux-x86_64 > "$scratch/logs/seed.log" 2>&1
+          cat "$scratch/logs/seed.log"
 
       - name: Enable QEMU binfmt_misc for linux/arm64 containers
         run: |
@@ -1042,19 +1009,30 @@ jobs:
               export DEBIAN_FRONTEND=noninteractive
               trap "chown -R $HOST_UID:$HOST_GID /scratch" EXIT
               apt-get update -qq > /scratch/logs/apt.log 2>&1
-              apt-get install -yqq --no-install-recommends clang lld llvm binutils file gzip tar coreutils ca-certificates qemu-user libc6-arm64-cross >> /scratch/logs/apt.log 2>&1
+              apt-get install -yqq --no-install-recommends clang lld llvm binutils libc6-dev file gzip tar coreutils ca-certificates qemu-user libc6-arm64-cross >> /scratch/logs/apt.log 2>&1
               clang --version | head -n 1 > /scratch/logs/toolchain.log
               ld.lld --version | head -n 1 >> /scratch/logs/toolchain.log
               llvm-strip --version | head -n 1 >> /scratch/logs/toolchain.log
               qemu-aarch64 --version | head -n 1 >> /scratch/logs/toolchain.log
               readelf --version | head -n 1 >> /scratch/logs/toolchain.log
               export TMPDIR=/scratch/tmp
-              export BLOOD_JOBS=4
+              export BLOOD_JOBS=16
+              # Bootstrap a non-PGO Stage-1 host blood from the pinned seed so linux-arm64
+              # runs in parallel with linux-x86_64 instead of waiting ~18m;
+              # build-linux-compiler-release.sh builds native host blood-dev from its own staged bdev workspace.
+              mkdir -p /scratch/host-blood
+              sh /workspace/tools/stage-bootstrap-ws.sh /scratch/host-ws /workspace
+              if ! (cd /scratch/host-ws && BLOOD_STD_STORE=0 BLOOD_OBJ_CACHE=0 BLOOD_CC=clang /scratch/seed/blood --db /scratch/host-db build blood.drive.main -o /scratch/host-blood/blood) > /scratch/logs/host-blood.log 2>&1; then
+                cat /scratch/logs/host-blood.log >&2
+                exit 1
+              fi
+              chmod +x /scratch/host-blood/blood
+              chmod -R u+rwX /scratch/host-ws /scratch/host-db 2>/dev/null || true
+              rm -rf /scratch/host-ws /scratch/host-db
               export BLOOD_RELEASE_LTO=thin
               export BLOOD_RELEASE_PGO=0
               export BLOOD_PREV_SIGS_DIR=/scratch/prev-sigs
               export BLOOD_HOST_BLOOD=/scratch/host-blood/blood
-              export BLOOD_HOST_BDEV=/scratch/host-blood/blood-dev
               rc=0
               sh /workspace/tools/build-linux-compiler-release.sh --target linux-arm64 /scratch/host-blood/blood /scratch/sysroot-al8-arm64 /scratch/dist > /scratch/logs/build.log 2>&1 || rc=$?
               cat /scratch/logs/build.log
@@ -1115,6 +1093,11 @@ jobs:
           count=$(find "$dist" -maxdepth 1 -type f -name 'blood-*.tar.gz' | wc -l | tr -d ' ')
           [ "$count" -eq 1 ] || { echo "::error::Expected 1 tarball in $dist, found $count"; exit 1; }
           (cd "$dist" && sha256sum -c SHA256SUMS.txt)
+          staged_skill=$(mktemp)
+          trap 'rm -f "$staged_skill"' EXIT
+          tar -xOzf "$dist/$archive" share/skill/SKILL.md > "$staged_skill"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$staged_skill"
           echo "manifest_digest=$(sha256sum "$dist/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
           echo "archive_sha256=$(sha256sum "$dist/$archive" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
@@ -1211,7 +1194,7 @@ jobs:
           sh tools/stage-bootstrap-ws.sh "$boot_ws"
           (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_LTO=thin BLOOD_PGO_GENERATE="$profraw" blood --db "$rel_db" build blood.drive.main -o "$pgo_gen")
           codesign --force --sign - --timestamp=none "$pgo_gen"
-          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_CALLS=off LLVM_PROFILE_FILE="$profraw/blood-%p-%m.profraw" "$pgo_gen" --db "$train_db" check .)
+          (cd "$boot_ws" && BLOOD_STD_STORE=0 BLOOD_CALLS=off BLOOD_CACHE_DIR="$train_db" LLVM_PROFILE_FILE="$profraw/blood-%p-%m.profraw" "$pgo_gen" check .)
           profraw_count=$(find "$profraw" -maxdepth 1 -type f -name '*.profraw' -size +0c | wc -l | tr -d ' ')
           test "$profraw_count" -ge 1
           xcrun llvm-profdata merge -o "$profdata" "$profraw"/*.profraw
@@ -1248,7 +1231,7 @@ jobs:
           cp -R pkg/binfmt pkg/tar "$bdev_src/pkg/"
           cp -R apps/bdev "$bdev_src/apps/bdev"
           printf 'Workspace { members: ["std", "pkg/binfmt", "pkg/tar", "apps/bdev"] }\n' > "$bdev_src/workspace.blood"
-          (cd "$bdev_src" && BLOOD_STD_STORE=0 "$stage/blood" --db "$bdev_db" build bdev.main -o "$stage/blood-dev")
+          (cd "$bdev_src" && BLOOD_STD_STORE=0 BLOOD_CACHE_DIR="$bdev_db" "$stage/blood" build bdev.main -o "$stage/blood-dev")
           chmod 0755 "$stage/blood-dev"
           strip -x "$stage/blood-dev"
           codesign --force --sign - --timestamp=none "$stage/blood-dev"
@@ -1264,6 +1247,8 @@ jobs:
             stage_args+=(--require-upgrade)
           fi
           sh tools/stage-compiler-share.sh "${stage_args[@]}"
+          . .github/release/lib.sh
+          check_release_metadata_parity --allow-older-seed --root . --staged-skill "$stage/share/skill/SKILL.md"
           archive="blood-$version-macos-arm64.tar.gz"
           tar --format=pax --owner=0 --group=0 --numeric-owner --no-xattrs -czf "$RUNNER_TEMP/dist/$archive" \
             -C "$stage" blood blood-dev std-store share LICENSE README.md THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt
@@ -1394,7 +1379,7 @@ jobs:
         run: |
           set -euo pipefail
           blood="$RUNNER_TEMP/shipping-blood/blood"
-          rm -rf "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out" "$RUNNER_TEMP/binsec-db" "$RUNNER_TEMP/docker-pull.log"
+          rm -rf "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out" "$RUNNER_TEMP/binsec-cache" "$RUNNER_TEMP/docker-pull.log"
           mkdir -p "$RUNNER_TEMP/binsec-bin" "$RUNNER_TEMP/binsec-out"
           # Overlap `docker pull` (~25s) with compiling `blood-binsec` and the harness inside this step.
           (
@@ -1414,9 +1399,9 @@ jobs:
           trap cleanup_pull EXIT
           # Run `blood-binsec` unit tests once (on shard 1); every shard runs `check-spec` and harness build/smoke.
           if [ "$SHARD_INDEX" = "1" ]; then
-            (cd tools/binsec && "$blood" --db "$RUNNER_TEMP/binsec-db" test && "$blood" --db "$RUNNER_TEMP/binsec-db" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
+            (cd tools/binsec && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" test && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
           else
-            (cd tools/binsec && "$blood" --db "$RUNNER_TEMP/binsec-db" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
+            (cd tools/binsec && BLOOD_CACHE_DIR="$RUNNER_TEMP/binsec-cache" "$blood" build blood_binsec.main -o "$RUNNER_TEMP/binsec-bin/blood-binsec")
           fi
           chmod +x "$RUNNER_TEMP/binsec-bin/blood-binsec"
           "$RUNNER_TEMP/binsec-bin/blood-binsec" check-spec
@@ -1805,8 +1790,8 @@ jobs:
       - name: Build ctgrind driver with shipping compiler
         run: |
           set -eu
-          rm -rf "$RUNNER_TEMP/ctgrind-driver-db" "$RUNNER_TEMP/ctgrind-logs" "$RUNNER_TEMP/ctgrind"
-          (cd tools/ctgrind && BLOOD_LTO=off BLOOD_OBJ_CACHE=0 "$RUNNER_TEMP/shipping-blood/blood" --db "$RUNNER_TEMP/ctgrind-driver-db" build ctgrind.main -o "$RUNNER_TEMP/ctgrind")
+          rm -rf "$RUNNER_TEMP/ctgrind-driver-cache" "$RUNNER_TEMP/ctgrind-logs" "$RUNNER_TEMP/ctgrind"
+          (cd tools/ctgrind && BLOOD_LTO=off BLOOD_OBJ_CACHE=0 BLOOD_CACHE_DIR="$RUNNER_TEMP/ctgrind-driver-cache" "$RUNNER_TEMP/shipping-blood/blood" build ctgrind.main -o "$RUNNER_TEMP/ctgrind")
       - name: Run ctgrind
         id: verify
         env:
@@ -1912,7 +1897,8 @@ jobs:
           set -eu
           blood="$RUNNER_TEMP/shipping-blood/blood"
           WORK="$RUNNER_TEMP/wycheproof-ws"
-          rm -rf "$WORK"
+          CACHE="$RUNNER_TEMP/wycheproof-cache"
+          rm -rf "$WORK" "$CACHE"
           mkdir -p "$WORK/pkg" "$WORK/tools"
           cp -R std "$WORK/std"
           cp -R pkg/verify "$WORK/pkg/verify"
@@ -1923,11 +1909,12 @@ jobs:
             cd "$WORK"
             export BLOOD_STD_STORE=0
             export BLOOD_OBJ_CACHE=0
-            "$blood" load --db .db .
-            "$blood" check --db .db --all-errors tools/wycheproof/
-            "$blood" lint --db .db tools/wycheproof/
-            BLOOD_RT_SCRUB=1 "$blood" test --db .db tools/wycheproof/
-            "$blood" build --db .db wycheproof.main -o wycheproof
+            export BLOOD_CACHE_DIR="$CACHE"
+            "$blood" load .
+            "$blood" check --all-errors tools/wycheproof/
+            "$blood" lint tools/wycheproof/
+            BLOOD_RT_SCRUB=1 "$blood" test tools/wycheproof/
+            "$blood" build wycheproof.main -o wycheproof
           )
           "$WORK/wycheproof" --vectors-dir "$RUNNER_TEMP/wycheproof-vectors/testvectors_v1"
 
@@ -2017,7 +2004,8 @@ jobs:
           set -eu
           blood="$RUNNER_TEMP/shipping-blood/blood"
           WORK="$RUNNER_TEMP/tls-limbo-ws"
-          rm -rf "$WORK"
+          CACHE="$RUNNER_TEMP/tls-limbo-cache"
+          rm -rf "$WORK" "$CACHE"
           mkdir -p "$WORK/pkg" "$WORK/tools"
           cp -R std "$WORK/std"
           cp -R pkg/verify "$WORK/pkg/verify"
@@ -2028,137 +2016,32 @@ jobs:
             cd "$WORK"
             export BLOOD_STD_STORE=0
             export BLOOD_OBJ_CACHE=0
-            "$blood" load --db .db .
-            "$blood" check --db .db --all-errors tools/tls-limbo/
-            "$blood" lint --db .db tools/tls-limbo/
-            BLOOD_RT_SCRUB=1 "$blood" test --db .db tools/tls-limbo/
-            "$blood" build --db .db tls_limbo.main -o tls-limbo
+            export BLOOD_CACHE_DIR="$CACHE"
+            "$blood" load .
+            "$blood" check --all-errors tools/tls-limbo/
+            "$blood" lint tools/tls-limbo/
+            BLOOD_RT_SCRUB=1 "$blood" test tools/tls-limbo/
+            "$blood" build tls_limbo.main -o tls-limbo
           )
           tools/tls-limbo/run.sh \
             --limbo "$RUNNER_TEMP/limbo-${LIMBO_REV}.json" \
             --bin "$WORK/tls-limbo"
 
-  # Optional experimental Windows x86_64 archive, staged from a completed windows.yml
-  # cold_bootstrap run at this exact commit (no published Windows B0 seed yet; avoids duplicating
-  # the 3-stage cold bootstrap or pulling caches into compiler-release.yml).
+  # Experimental Windows x86_64 archive, built and verified in this same run via windows.yml
+  # cold-bootstrap (zero shared caches; uploads blood-windows-x86_64-release and reports digests).
   windows:
     name: Windows x86_64 compiler archive (experimental)
     needs: [plan]
     if: needs.plan.outputs.include_windows == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    uses: ./.github/workflows/windows.yml
     permissions:
       contents: read
-      actions: read
-    outputs:
-      manifest_digest: ${{ steps.digest.outputs.manifest_digest }}
-      archive_sha256: ${{ steps.digest.outputs.archive_sha256 }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-          sparse-checkout-cone-mode: false
-          sparse-checkout: |
-            /.github/release/
-            /tools/check-release-tarball.sh
-      - name: Verify Windows cold-bootstrap workflow run
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          WINDOWS_ARTIFACT_RUN: ${{ needs.plan.outputs.windows_artifact_run }}
-          TARGET_SHA: ${{ needs.plan.outputs.release_sha }}
-          INPUT_PUBLISH: ${{ inputs.publish }}
-        run: |
-          set -euo pipefail
-          . .github/release/lib.sh
-          expected_branch=""
-          if [ "$INPUT_PUBLISH" = true ] || [ "$GITHUB_REF" = refs/heads/dev ] || [ "$GITHUB_REF" = refs/heads/production ]; then
-            expected_branch=${GITHUB_REF#refs/heads/}
-          fi
-          verify_windows_artifact_run "$GH_REPO" "$WINDOWS_ARTIFACT_RUN" "$TARGET_SHA" "$expected_branch"
-      - name: Download gated Windows cold-bootstrap artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: blood-windows-x86_64-cold-bootstrap
-          repository: ${{ github.repository }}
-          run-id: ${{ needs.plan.outputs.windows_artifact_run }}
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/win-dist
-      - id: digest
-        name: Gate Windows archive and record manifest digest
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TARGET_SHA: ${{ needs.plan.outputs.release_sha }}
-          PUBLISH: ${{ needs.plan.outputs.publish }}
-        run: |
-          set -euo pipefail
-          dist="$RUNNER_TEMP/win-dist"
-          archive="blood-${VERSION}-windows-x86_64.zip"
-          expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
-          actual_list=$(cd "$dist" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
-          [ "$actual_list" = "$expected_list" ] || {
-            echo "::error::Unexpected files in Windows artifact (expected: SHA256SUMS.txt, $archive; got: $(tr '\n' ' ' <<< "$actual_list"))"
-            exit 1
-          }
-          [ -f "$dist/$archive" ] && [ ! -L "$dist/$archive" ] || { echo "::error::Missing $dist/$archive"; exit 1; }
-          [ -f "$dist/SHA256SUMS.txt" ] && [ ! -L "$dist/SHA256SUMS.txt" ] || { echo "::error::Missing $dist/SHA256SUMS.txt"; exit 1; }
-          archive_sha=$(sha256sum "$dist/$archive" | awk '{print $1}')
-          if ! printf '%s  %s\n' "$archive_sha" "$archive" | cmp -s "$dist/SHA256SUMS.txt" -; then
-            echo "::error::Windows SHA256SUMS.txt does not match expected single-line entry for $archive"
-            exit 1
-          fi
-          (cd "$dist" && sha256sum -c SHA256SUMS.txt)
-          sh tools/check-release-tarball.sh --strict --name blood --target windows-x86_64 "$dist/$archive"
-          if [ "$PUBLISH" = true ]; then
-            for path in \
-              share/blood/skill/SKILL.md \
-              share/blood/skill/.version \
-              share/blood/skill/std.sig \
-              share/blood/skill/pkg.sig \
-              share/blood/migrations/UPGRADE.md \
-              share/blood/migrations/api-diff.txt; do
-              count=$(unzip -Z1 "$dist/$archive" | awk -v p="$path" '$0 == p { n++ } END { print n + 0 }')
-              [ "$count" -eq 1 ] || { echo "::error::Windows archive must contain $path exactly once (found $count)"; exit 1; }
-              unzip -Zl "$dist/$archive" | awk -v p="$path" '
-                {
-                  if (NF < 10) next
-                  mode = $1
-                  if (!(substr(mode, 1, 1) == "-" || (substr(mode, 1, 1) == "?" && $3 != "unx"))) next
-                  tail = $0
-                  for (i = 1; i <= 9; i++) sub(/^[[:space:]]*[^[:space:]]+[[:space:]]/, "", tail)
-                  if (tail == p) c++
-                }
-                END { if (c != 1) exit 1 }
-              ' || { echo "::error::Windows archive entry $path must be a unique regular file"; exit 1; }
-            done
-            pending="$RUNNER_TEMP/win-pending.md"
-            upgrade="$RUNNER_TEMP/win-upgrade.md"
-            gh api "repos/$GH_REPO/contents/releases/pending/v$VERSION.md?ref=$TARGET_SHA" > "$RUNNER_TEMP/win-pending.json"
-            jq -e '.type == "file" and .encoding == "base64"' "$RUNNER_TEMP/win-pending.json" >/dev/null || {
-              echo "::error::releases/pending/v$VERSION.md is not a base64 file at $TARGET_SHA"
-              exit 1
-            }
-            jq -er '.content' "$RUNNER_TEMP/win-pending.json" | tr -d '\n\r' | base64 -d > "$pending"
-            unzip -p "$dist/$archive" share/blood/migrations/UPGRADE.md > "$upgrade"
-            cmp -s "$upgrade" "$pending" || {
-              echo "::error::Windows UPGRADE.md does not match releases/pending/v$VERSION.md at $TARGET_SHA"
-              exit 1
-            }
-          fi
-          echo "manifest_digest=$(sha256sum "$dist/SHA256SUMS.txt" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-          echo "archive_sha256=$archive_sha" >> "$GITHUB_OUTPUT"
-      - name: Upload compiler release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: blood-windows-x86_64-release
-          path: |
-            ${{ runner.temp }}/win-dist/blood-*-windows-x86_64.zip
-            ${{ runner.temp }}/win-dist/SHA256SUMS.txt
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
+    with:
+      release_sha: ${{ needs.plan.outputs.release_sha }}
+      version: ${{ needs.plan.outputs.version }}
+      prev_tag: ${{ needs.plan.outputs.prev_tag }}
+      publish: ${{ needs.plan.outputs.publish == 'true' }}
+      initial_release: ${{ github.event_name == 'workflow_dispatch' && inputs.initial_release }}
 
   # All staged archives and one SHA256SUMS.txt covering them, exactly what the GitHub Release carries.
   # Each job's manifest and archive digests are checked against its job outputs before joining.
@@ -2353,7 +2236,7 @@ jobs:
           LINUX_ARM64_SHA256: ${{ needs.linux-arm64.outputs.archive_sha256 }}
           MACOS_SHA256: ${{ needs.macos.outputs.archive_sha256 }}
           INCLUDE_WINDOWS: ${{ needs.plan.outputs.include_windows }}
-          INPUT_INCLUDE_WINDOWS: ${{ inputs.include_windows }}
+          INPUT_INCLUDE_WINDOWS: ${{ inputs.include_windows && 'true' || 'false' }}
           WINDOWS_SHA256: ${{ needs.windows.outputs.archive_sha256 }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: .github/release/compiler-publish.sh "$RUNNER_TEMP/in"
@@ -2416,7 +2299,7 @@ jobs:
         (inputs.mirror_tag != '' && !inputs.publish && needs.plan.result == 'skipped') ||
         (inputs.mirror_tag == '' && inputs.publish && needs.publish.result == 'success')
       )
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 5
     outputs:
       channel: ${{ steps.check.outputs.channel }}
@@ -2468,7 +2351,7 @@ jobs:
         (inputs.mirror_tag != '' && !inputs.publish && needs.plan.result == 'skipped') ||
         (inputs.mirror_tag == '' && inputs.publish && needs.publish.result == 'success')
       )
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     environment: release
     concurrency:

@@ -1,5 +1,5 @@
 /// Zero-socket in-memory HTTP/1.1 testkit driving the real [[Conn]], [[App]], [[HeadGate]], and
-/// [[StreamApp]] pipeline (`server/app_service.blood`, `h1/conn.blood`, `fetch.blood`).
+/// [[StreamApp]] pipeline (`server/app_service.blood`, `h1/conn.blood`, `h1/fetch.blood`).
 ///
 /// Covers [[TestReqError]], [[TestCallError]], [[TestReq]], [[TestRes]], [[call_req]],
 /// [[call_gated]], [[call_stream]], and [[call_raw]]. Because `app/app.blood`
@@ -415,8 +415,8 @@ priv fn test_res_from_fetch_err(err: FetchError, saw_continue: bool, closed: boo
         .Reply { err: bad } => .BadResponse { at: bad.at },
         .TooLarge { err: big } => .ResponseTooLarge { len: big.len, max: big.max },
         .Short {} => .IncompleteResponse,
-        .BadUrl { .. } | .Insecure { .. } | .Downgrade { .. } | .BadRedirect { .. }
-            | .TooManyRedirects { .. } | .NoAddress { .. } | .BadAddress { .. }
+        .BadUrl { .. } | .Insecure { .. } | .BadRedirect { .. }
+            | .NoAddress { .. } | .BadAddress { .. }
             | .UnsupportedAddress { .. } | .PrivateAddress { .. } | .Timeout {}
             | .Cancelled {} | .Network { .. } | .Tls { .. } => .BadResponse { at: 0 },
     }

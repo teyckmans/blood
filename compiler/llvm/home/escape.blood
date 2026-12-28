@@ -2,32 +2,6 @@
 /// used by register and slot homing (`home_function`).
 namespace compiler;
 
-priv fn own_read_reg(own: Option<OwnershipOp>) -> Option<u32> {
-    match own {
-        Option.Some(value) => match value {
-            OwnershipOp.Fill { src, .. } | OwnershipOp.Replace { src, .. } | OwnershipOp.CopyReg { src, .. }
-            | OwnershipOp.DropValue { src } | OwnershipOp.CommitEdit { src, .. } => Option<u32>.Some(operand_reg(src))
-            OwnershipOp.LendValue { src, .. } => Option<u32>.Some(src)
-            _ => Option<u32>.None
-        }
-        Option.None => Option<u32>.None
-    }
-}
-
-/// Every slot an ownership effect names: its access root, or each slot a scope end closes.
-priv fn own_slots(own: Option<OwnershipOp>, mut out: Vec<u32>) {
-    match own {
-        Option.Some(value) => match value {
-            OwnershipOp.Read { access, .. } | OwnershipOp.Copy { access, .. } | OwnershipOp.Take { access, .. }
-            | OwnershipOp.Fill { access, .. } | OwnershipOp.Replace { access, .. } | OwnershipOp.Drop { access, .. }
-            | OwnershipOp.Lend { access, .. } | OwnershipOp.BeginEdit { access, .. } | OwnershipOp.CommitEdit { access, .. } => out.push(access_place(access).root)
-            OwnershipOp.ScopeEnd { slots } => { for s in slots { out.push(s) } }
-            _ => ()
-        }
-        Option.None => ()
-    }
-}
-
 priv fn mark_slot(mut esc: buf<bool>, s: u32) { if s.to_u64() < esc.len() { esc.set(s.to_u64(), true) } }
 
 priv fn by_place_escapes(args: Vec<BirCallArg>, mut esc: buf<bool>) {
@@ -139,7 +113,15 @@ priv fn note_addr_captured(m: BirModule, mut memo: AbiMemo, c: FnCtx, op: BirOp,
         BirOp.CallFn { args, .. } => by_place_escapes(args, mut hard)
         BirOp.CCall { args, .. } => by_place_escapes(args, mut hard)
         BirOp.MakeStackFn { captures, .. } => by_place_escapes(captures, mut hard)
-        BirOp.BufSlice { place, writable: true, .. } => if place_has_union_field(place) { mark_slot(mut hard, place.root) }
+        BirOp.BufSlice { place, writable: true, .. } => {
+            let inline_arr = if place.root.to_u64() < c.f.slots.len() {
+                let pty = place_type(c.f, place).to_u64()
+                pty < m.types.len() && m.types[pty] is BirTypeNode.Array
+            } else {
+                false
+            }
+            if place_has_union_field(place) || inline_arr { mark_slot(mut hard, place.root) }
+        }
         _ => ()
     }
     if own is Option.Some { value: OwnershipOp.Lend { access, .. } } { note_lend(mut esc, mut lends, access_place(access).root, b, j, std.u32.MAX) }

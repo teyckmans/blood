@@ -1,6 +1,7 @@
 /// Win32 Winsock2 networking & DNS PAL for `std.os` and `std.sys`: lazy atomic `WSAStartup`
 /// once-init (`std.rt.ROOT_WSA_INIT = 476u64` in `RtRoot`), canonical Winsock error translation
-/// (`std.sys.wsa_err_to_errno`, delegated from `std.sys.win32_error_to_errno`), lock-free
+/// (`std.sys.wsa_err_to_errno` and `std.rt.wsa_err_to_errno`, also called by
+/// `std.rt.win32_error_to_errno`), lock-free
 /// `win_fd_table` (`WinFdKind.Socket`) handle registration and linear ABA-safe pinning,
 /// non-inheritable overlapped socket creation (`WSASocketW` + `SetHandleInformation`),
 /// `SO_EXCLUSIVEADDRUSE` listener binding, chunk-clamped `send`/`recv`, `ioctlsocket` (`FIONBIO`,
@@ -198,9 +199,16 @@ priv shareable extern service WinNetSys {
 }
 
 /// Canonical Winsock `WSAGetLastError()` (and `SO_ERROR` / `WSAStartup`) error translation table
-/// (also delegated to by `std.sys.win32_error_to_errno` for `10000..=11999`). Unmapped codes fall
+/// (forwards to [[std.rt.wsa_err_to_errno]]; `std.rt.win32_error_to_errno` calls
+/// `std.rt.wsa_err_to_errno` directly for `10000..=11999`). Unmapped codes fall
 /// back to `std.os.EIO`.
 pub fn std.sys.wsa_err_to_errno(wsa: i32) -> i32 {
+    std.rt.wsa_err_to_errno(wsa)
+}
+
+/// Uncounted Winsock error table shared by [[std.sys.wsa_err_to_errno]],
+/// `std.rt.win32_error_to_errno`, and the `std.rt` waker.
+pub fn std.rt.wsa_err_to_errno(wsa: i32) -> i32 {
     match wsa {
         8i32 => std.os.ENOMEM,
         10004i32 => std.os.EINTR,
@@ -648,8 +656,9 @@ priv fn win_net_bind_listen_sa(
 }
 
 /// Internal Windows `accept` helper: accepts a connection, clears `HANDLE_FLAG_INHERIT` via
-/// `SetHandleInformation`, registers in `win_fd_table`, optionally switches to non-blocking via
-/// `FIONBIO`, and enables `TCP_NODELAY`. Closes the accepted socket on any setup failure.
+/// `SetHandleInformation`, registers in `win_fd_table`, applies `nonblock_mode` via
+/// `win_net_set_nonblocking` (Winsock `accept` inherits the listener's `FIONBIO` state), and
+/// enables `TCP_NODELAY`. Closes the accepted socket on any setup failure.
 priv fn win_accept_inner(lraw: i32, nonblock_mode: u32) -> std.os.Fd fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
@@ -684,9 +693,7 @@ priv fn win_accept_inner(lraw: i32, nonblock_mode: u32) -> std.os.Fd fails { std
     let raw: i32 = win_socket_register(accepted_sock)?
     let client: std.os.Fd = std.os.from_raw(raw)
     let opt_err: Option<i32> = try {
-        if nonblock_mode != 0u32 {
-            std.rt.win_net_set_nonblocking(raw, 1u32)?
-        }
+        std.rt.win_net_set_nonblocking(raw, nonblock_mode)?
         std.rt.win_net_set_option_raw(raw, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)?
         Option.None
     } catch {

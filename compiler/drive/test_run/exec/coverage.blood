@@ -48,13 +48,13 @@ priv fn k2_prepare_coverage(closed: blood.query.ClosedBundle, mut sources: Map<b
     let files = Set.new<str>()
     if h.program is .Some(program) {
         for f in program.files {
-            let path = normalize_rel_path(f.path)
+            let path = std.path.normalize(f.path)
             if !f.is_test && k2_coverage_member(path, program.pkgs) { let _ = files.insert(path) }
         }
     }
     for u in closed.units {
         let .Some(s) = sources.lookup(u.id) else { continue }
-        if !files.contains(normalize_rel_path(s.file)) { continue }
+        if !files.contains(std.path.normalize(s.file)) { continue }
         let (body, types) = try { blood.emit.emit_decode_unit_body_only(u.unit)? } catch {
             why => fail blood.emit.emit_fault_to_fault(why, "coverage")
         }

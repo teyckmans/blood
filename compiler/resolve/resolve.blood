@@ -50,10 +50,16 @@ pub enum Meaning {
 /// head, which an expression reads as field selections in order.
 pub struct Resolved { meaning: Meaning, rest: Vec<str> }
 
+/// Whether a recorded reference site may be rewritten directly or only observed for capture.
+@derive(Copy, Eq)
+pub enum RefSite.Kind { Editable, ObserveOnly }
+
 /// One user-written definition reference recorded during resolve when `record_refs` is enabled.
 /// `target` is `None` with `self_ref: true` for self-references. `seg_count` counts the
 /// `.`-separated segments belonging to the resolved reference (excluding a trailing member when
 /// `is_member` is true), or `0` when a caller leaves segment counting to the span consumer.
+/// `pat_role` is populated on nominal pattern heads (including `catch` arm patterns, which resolve
+/// under `PatRole.Test`) and stays `.None` for expression and type sites.
 @derive(Copy)
 pub struct RefSite {
     target: Option<blood.Hash> = Option.None
@@ -62,6 +68,8 @@ pub struct RefSite {
     seg_count: u16 = 0u16
     self_ref: bool = false
     is_member: bool = false
+    pub kind: RefSite.Kind = .Editable
+    pub pat_role: Option<blood.PatRole> = .None
 }
 
 @inline
@@ -71,6 +79,11 @@ priv fn opt_hash_eq(a: Option<blood.Hash>, b: Option<blood.Hash>) -> bool {
         (.None, .None) => true
         _ => false
     }
+}
+
+@inline
+priv fn pat_role_tag(role: Option<blood.PatRole>) -> u8 {
+    match role { .None => 0u8, .Some(.Test) => 1u8, .Some(.Binder) => 2u8 }
 }
 
 impl std.Eq for RefSite {
@@ -86,6 +99,8 @@ impl std.Eq for RefSite {
             && a.span.hi == b.span.hi
             && a.is_member == b.is_member
             && a.seg_count == b.seg_count
+            && a.kind == b.kind
+            && pat_role_tag(a.pat_role) == pat_role_tag(b.pat_role)
             && same_expr
     }
 }
@@ -98,7 +113,7 @@ priv const RESOLVE_SCRATCH_MAX_VEC: u64 = 4096u64
 priv const RESOLVE_SCRATCH_MAX_MAP: u64 = 1024u64
 priv const RESOLVE_SCRATCH_MAX_BYTES: u64 = 16384u64
 
-/// Deduplication key matching `push_ref_site`'s five-field equality check (excluding `expr_id` and `seg_count`).
+/// Dedup key matching `push_ref_site`'s seven-field equality (excluding `expr_id` and `seg_count`).
 @derive(Copy, Eq, std.Hash)
 priv struct RefSiteKey {
     priv lo: u32
@@ -107,14 +122,18 @@ priv struct RefSiteKey {
     priv has_target: bool
     priv self_ref: bool
     priv is_member: bool
+    priv observe_only: bool
+    priv pat_role: u8
 }
 
-/// Build the five-field deduplication key used by `push_ref_site`.
+/// Build the seven-field deduplication key used by `push_ref_site`.
 @inline
-priv fn ref_site_key(target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, is_member: bool) -> RefSiteKey {
+priv fn ref_site_key(target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, is_member: bool, kind: RefSite.Kind, pat_role: Option<blood.PatRole>) -> RefSiteKey {
+    let observe_only = kind is .ObserveOnly
+    let role = pat_role_tag(pat_role)
     match target {
-        .Some(h) => RefSiteKey { lo: at.lo, hi: at.hi, target: h, has_target: true, self_ref, is_member }
-        .None => RefSiteKey { lo: at.lo, hi: at.hi, target: blood.zero_hash(), has_target: false, self_ref, is_member }
+        .Some(h) => RefSiteKey { lo: at.lo, hi: at.hi, target: h, has_target: true, self_ref, is_member, observe_only, pat_role: role }
+        .None => RefSiteKey { lo: at.lo, hi: at.hi, target: blood.zero_hash(), has_target: false, self_ref, is_member, observe_only, pat_role: role }
     }
 }
 
@@ -167,6 +186,14 @@ priv fn lex_name_bit(name: str) -> u64 {
     }
 }
 
+/// How an associated call `T.op(..)` resolves for a type parameter `T`, stored beside `generics`.
+pub enum ParamBound {
+    None
+    One { target: std.meta.Def }
+    Applied { spelling: str }
+    Many { spellings: Vec<str> }
+}
+
 /// One item being resolved: its source, the names snapshot, where it is written, and the Def
 /// built so far. `d.slots` holds distinct targets in first-resolved order with no flags until
 /// `seal` puts them in canonical order.
@@ -181,6 +208,9 @@ pub struct Ctx {
     /// The file's package trust from the load's `PKG1`, when the caller holds it; `None` keeps
     /// the namespace rule alone (a fixture), `Some` proves a `src/` realm.
     trust: Option<blood.PackageTrust> = Option.None
+    /// Whether unbound-name misses skip `near_bound` (another file failed to parse, or a parallel
+    /// worker discards faults for main-thread retry).
+    priv hints: UnboundHints = .Full
     /// Whether the item's own name means `SelfRef` (fn, struct, enum, trait), not a slot.
     allow_self: bool
     /// Whether a module-private item of the same name is written in this item's namespace:
@@ -212,6 +242,8 @@ pub struct Ctx {
     lex_levels: Vec<u32> = []
     /// Reusable par_map-safe scratch byte buffer for >23B binding map probes (<=23B uses stack SSO).
     qbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Lazily populated per-session suggestion cache (`.None` until a miss).
+    priv near_cache: Option<Box<NearBoundCache>> = .None
     /// Incremental high-water mark for `ql_used` (`c.s.exprs[0..ql_scanned]` already scanned).
     ql_scanned: u64 = 0
     ql_hi: u64 = 0
@@ -233,9 +265,8 @@ pub struct Ctx {
     /// and the full key, never the written spelling, so `trait syntax.Canon` written in
     /// `namespace syntax.gen` still names itself by `Canon` and `syntax.Canon`.
     self_key: blood.DeclaredKey = blood.DeclaredKey { bind_ns: "", leaf: "", full: "" }
-    /// Beside `generics`, each type parameter's one bound when it has exactly one and that bound
-    /// takes no arguments: `T.op()` calls that trait's op (b3432).
-    sole_bounds: Vec<Option<std.meta.Def>> = []
+    /// Beside `generics`, how each type parameter's bounds shape an associated call `T.op(..)`.
+    param_bounds: Vec<ParamBound> = []
     /// Expression ids lowered from `SurfaceExprKind.Format`, carried in `Presentation.formats`.
     formats: Vec<u32> = []
     /// The `for` type of the enclosing `impl`, resolved directly in `ty` instead of mutating `c.s.types`.
@@ -270,6 +301,8 @@ pub struct Ctx {
     record_refs: bool = false
     /// Temporarily suppresses `ref_sites` recording during synthetic re-resolutions.
     suppress_refs: bool = false
+    /// Kind stamped on recorded `ref_sites` (`.ObserveOnly` in `quote` or `@deriver` strings).
+    ref_kind: RefSite.Kind = .Editable
     /// Pre-lowering surface arena lengths so quote-appended synthetic nodes stay excluded.
     orig_exprs: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
     orig_types: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
@@ -310,6 +343,16 @@ priv fn open_ref(mut c: Ctx) -> std.meta.Def { push_ref(mut c, blood.DefRef.Open
 /// 1267a9a07326 added its fourth spelling).
 priv fn word_reject(code: blood.Code, at: blood.TextSpan, text: str) -> blood.Rejected {
     blood.Rejected { diags: [blood.Diag { code: code, site: span_site(at), args: [blood.DiagArg.Word { text: text.clone() }] }] }
+}
+
+priv fn binder_type_args_reject(at: blood.TextSpan, name: str) -> blood.Rejected {
+    word_reject(blood.Code.TypeArgument, at, "local or closure binding `$name` takes no type arguments")
+}
+
+priv fn variant_type_args_reject(at: blood.TextSpan, path: str, variant: str) -> blood.Rejected {
+    let owner = std.text.strip_suffix(path, ".$variant") ?? ""
+    let hint = if owner.len() > 0 { " (for example `$owner<...>`)" } else { "" }
+    word_reject(blood.Code.TypeArgument, at, "enum variant `$path` takes no type arguments; write them on the enum itself$hint")
 }
 
 priv fn dup_reject_at(at: blood.TextSpan, prev: blood.TextSpan, text: str) -> blood.Rejected {
@@ -528,45 +571,47 @@ priv fn sync_ref_site_index(mut c: Ctx, n: u64) {
     c.ref_site_index.reserve(n - c.ref_sites_indexed)
     for k in c.ref_sites_indexed..n {
         let prev = c.ref_sites[k]
-        let _ = c.ref_site_index.insert(ref_site_key(prev.target, prev.self_ref, prev.span, prev.is_member))
+        let _ = c.ref_site_index.insert(ref_site_key(prev.target, prev.self_ref, prev.span, prev.is_member, prev.kind, prev.pat_role))
     }
     c.ref_sites_indexed = n
 }
 
 /// Append one deduplicated `RefSite` when recording is active and `at` is non-empty.
-priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>) {
+priv fn push_ref_site(mut c: Ctx, target: Option<blood.Hash>, self_ref: bool, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) {
     if !recording(c) || at.lo >= at.hi { return }
+    let kind = c.ref_kind
     let n: u64 = c.ref_sites.len()
     if c.ref_sites_indexed > n {
         c.ref_site_index.clear()
         c.ref_sites_indexed = 0u64
     }
     if n <= RESOLVE_INDEX_SPILL {
+        let role = pat_role_tag(pat_role)
         let i = n
         while i > 0 {
             i -= 1
             let prev = c.ref_sites[i]
-            if prev.span.lo == at.lo && prev.span.hi == at.hi && prev.self_ref == self_ref && prev.is_member == is_member && opt_hash_eq(prev.target, target) {
+            if prev.span.lo == at.lo && prev.span.hi == at.hi && prev.self_ref == self_ref && prev.is_member == is_member && prev.kind == kind && pat_role_tag(prev.pat_role) == role && opt_hash_eq(prev.target, target) {
                 return
             }
         }
     } else {
         sync_ref_site_index(mut c, n)
-        if !c.ref_site_index.insert(ref_site_key(target, self_ref, at, is_member)) {
+        if !c.ref_site_index.insert(ref_site_key(target, self_ref, at, is_member, kind, pat_role)) {
             return
         }
         c.ref_sites_indexed = n + 1u64
     }
-    c.ref_sites.push(RefSite { target, span: at, expr_id, seg_count, self_ref, is_member })
+    c.ref_sites.push(RefSite { target, span: at, expr_id, seg_count, self_ref, is_member, kind, pat_role })
 }
 
 /// Record a user-written reference site for `m` when `record_refs` is active and not suppressed.
-priv fn record_ref_at(mut c: Ctx, m: Meaning, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>) {
+priv fn record_ref_at(mut c: Ctx, m: Meaning, at: blood.TextSpan, seg_count: u16, is_member: bool, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) {
     if !recording(c) || at.lo >= at.hi { return }
     match m {
-        Meaning.Def { target } => push_ref_site(mut c, .Some(target), false, at, seg_count, is_member, expr_id)
-        Meaning.SelfRef => push_ref_site(mut c, .None, true, at, seg_count, is_member, expr_id)
-        Meaning.Member { owner, self_owner, .. } => push_ref_site(mut c, if self_owner { .None } else { .Some(owner) }, self_owner, at, seg_count, true, expr_id)
+        Meaning.Def { target } => push_ref_site(mut c, .Some(target), false, at, seg_count, is_member, expr_id, pat_role)
+        Meaning.SelfRef => push_ref_site(mut c, .None, true, at, seg_count, is_member, expr_id, pat_role)
+        Meaning.Member { owner, self_owner, .. } => push_ref_site(mut c, if self_owner { .None } else { .Some(owner) }, self_owner, at, seg_count, true, expr_id, pat_role)
         Meaning.Param { .. } | Meaning.Local { .. } => ()
     }
 }
@@ -582,15 +627,23 @@ priv fn meaning_ref_synth(mut c: Ctx, m: Meaning, at: blood.TextSpan) -> std.met
 }
 
 /// Like `meaning_ref`, recording at `ref_at` with explicit segment count and optional expression id.
-priv fn meaning_ref_with(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan, seg_count: u16, expr_id: Option<u32>) -> std.meta.Def fails { blood.Rejected } {
+priv fn meaning_ref_with(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan, seg_count: u16, expr_id: Option<u32>, pat_role: Option<blood.PatRole> = .None) -> std.meta.Def fails { blood.Rejected } {
     let r = meaning_ref_synth(mut c, m, diag_at)?
-    if recording(c) { record_ref_at(mut c, m, ref_at, seg_count, m is Meaning.Member, expr_id) }
+    if recording(c) { record_ref_at(mut c, m, ref_at, seg_count, m is Meaning.Member, expr_id, pat_role) }
     r
 }
 
 /// The reference a `Meaning.Def`, `SelfRef` or `Member` owner stands for. A binder has none.
 priv fn meaning_ref(mut c: Ctx, m: Meaning, at: blood.TextSpan) -> std.meta.Def fails { blood.Rejected } {
     meaning_ref_with(mut c, m, at, at, 0u16, Option.None)?
+}
+
+/// Like `meaning_ref`, recording an `.ObserveOnly` `RefSite` for non-editable user-written syntax.
+priv fn meaning_ref_observe(mut c: Ctx, m: Meaning, diag_at: blood.TextSpan, ref_at: blood.TextSpan) -> std.meta.Def fails { blood.Rejected } {
+    let prev = c.ref_kind
+    c.ref_kind = .ObserveOnly
+    defer { c.ref_kind = prev }
+    meaning_ref_with(mut c, m, diag_at, ref_at, 0u16, Option.None)?
 }
 
 @inline
@@ -853,6 +906,8 @@ pub struct SessionScratch {
     ql_base_hi: u64 = 0
     std_caller: Option<blood.Hash> = Option.None
     std_site: Option<blood.Hash> = Option.None
+    /// Per-file suggestion cache; cleared in `resolve_session_reuse`.
+    priv near_cache: Option<Box<NearBoundCache>> = .None
 }
 
 pub struct Session {
@@ -878,6 +933,7 @@ pub fn resolve_session_new(move docs: Map<u32, Vec<u64>>, move snapshot: DotSnap
         batch_allowed_ready: snapshot.batch_allowed_ready,
         path: move snapshot.path,
         trust: snapshot.trust,
+        hints: snapshot.hints,
     }
     let names: Vec<blood.Names> = Vec.with_capacity<blood.Names>(1)
     names.push(move snapshot.names)
@@ -903,6 +959,7 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
         batch_allowed_ready,
         path,
         trust,
+        hints,
     } = move snapshot
     // `dot_candidates_into_with_batch` overwrites both maps with fresh ones, so idle capacity is never reused.
     let index_next: Map<str, Vec<blood.DotCandidate>> = if index_ready {
@@ -940,6 +997,7 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
         batch_allowed_ready,
         path: move path,
         trust,
+        hints,
     }
     sess.names.clear()
     sess.names.push(move new_names)
@@ -970,6 +1028,7 @@ pub fn resolve_session_reuse(mut sess: Session, move docs: Map<u32, Vec<u64>>, m
     sess.scratch.ql_base_hi = 0u64
     sess.scratch.std_caller = std_caller
     sess.scratch.std_site = std_site
+    sess.scratch.near_cache = .None
 }
 
 /// The one way an item is resolved, unsealed: `s` and `names` move into its `Ctx` and come back
@@ -1078,12 +1137,14 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
     let ql_hi = if ql_sc != 0 { sc.ql_base_hi } else { 0u64 }
     let c: Ctx = Ctx {
         s, names, ns, name: it.name.clone(), path: std.mem.take(mut rest.path), trust: rest.trust,
+        hints: rest.hints,
         allow_self: false, priv_self: priv_self_val, priv_self_ready: priv_ready,
         generics: [], params: 0, d, open: [],
         expr_offsets: std.mem.take(mut sc.expr_offsets), expr_ends: std.mem.take(mut sc.expr_ends),
         lex_names: std.mem.take(mut sc.lex_names), lex_parents: std.mem.take(mut sc.lex_parents),
         lex_tags: std.mem.take(mut sc.lex_tags), lex_levels: std.mem.take(mut sc.lex_levels),
         qbuf: std.mem.take(mut sc.qbuf),
+        near_cache: std.mem.take(mut sc.near_cache),
         pat_spans: std.mem.take(mut sc.pat_spans),
         slot_index: std.mem.take(mut sc.slot_index), ref_site_index: std.mem.take(mut sc.ref_site_index),
         ql_scanned: ql_sc, ql_hi,
@@ -1125,7 +1186,11 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
     match kres {
         KindRes.Ok { kind } => {
             if c.slot_overflow {
-                scratch_restore_base(mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels, move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans)
+                scratch_restore_base(
+                    mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags,
+                    move c.lex_levels, move c.qbuf, move c.slot_index, move c.ref_site_index,
+                    move c.pat_spans, move c.near_cache,
+                )
                 scratch_restore_outputs(mut sc, move c.d, [], move c.expr_offsets, move c.expr_ends, move c.ref_sites)
                 let rej = word_reject(blood.Code.UnsupportedType, it_span, "definition references more than 65536 distinct external definitions")
                 return Resolving { out: ItemOut.Rejected { diags: rej.diags }, s: c.s, names: c.names }
@@ -1133,19 +1198,31 @@ priv fn resolve_moved_with(move s: blood.Surface, move names: blood.Names, item:
             c.d.kind = kind
             let dots = std.mem.take(mut sc.dots)
             dot_candidates_into_with_batch(c.names, c.d, c.open, mut rest, batch_dots, allowed_dots, mut dots)
-            scratch_restore_base(mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels, move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans)
+            scratch_restore_base(
+                mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
+                move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
+                move c.near_cache,
+            )
             let doc_text = item_docs_direct(c.s, docs, it_lo, extra_los, it_head)
             let p = blood.Presentation { name: c.name, leaf: c.self_key.leaf, docs: doc_text, doc_form: .Raw, locals: c.binders, slots: [], type_params: c.generics, formats: c.formats }
             let pres = Presented { draft: blood.Draft { def: c.d, open: c.open, dots }, presentation: p, expr_offsets: c.expr_offsets, expr_ends: c.expr_ends, ref_sites: c.ref_sites }
             Resolving { out: ItemOut.Ok { pres }, s: c.s, names: c.names }
         }
         KindRes.Rejected { diags } => {
-            scratch_restore_base(mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels, move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans)
+            scratch_restore_base(
+                mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
+                move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
+                move c.near_cache,
+            )
             scratch_restore_outputs(mut sc, move c.d, [], move c.expr_offsets, move c.expr_ends, move c.ref_sites)
             Resolving { out: ItemOut.Rejected { diags }, s: c.s, names: c.names }
         }
         KindRes.Unsupported { err } => {
-            scratch_restore_base(mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels, move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans)
+            scratch_restore_base(
+                mut sc, move c.lex_names, move c.lex_parents, move c.lex_tags, move c.lex_levels,
+                move c.qbuf, move c.slot_index, move c.ref_site_index, move c.pat_spans,
+                move c.near_cache,
+            )
             scratch_restore_outputs(mut sc, move c.d, [], move c.expr_offsets, move c.expr_ends, move c.ref_sites)
             Resolving { out: ItemOut.Unsupported { err }, s: c.s, names: c.names }
         }
@@ -1201,6 +1278,7 @@ priv fn scratch_restore_base(
     move slot_index: Map<blood.Hash, u32>,
     move ref_site_index: Set<RefSiteKey>,
     move pat_spans: Map<u32, blood.TextSpan>,
+    move near_cache: Option<Box<NearBoundCache>>,
 ) {
     sc.lex_names = move lex_names
     sc.lex_parents = move lex_parents
@@ -1210,6 +1288,7 @@ priv fn scratch_restore_base(
     sc.slot_index = move slot_index
     sc.ref_site_index = move ref_site_index
     sc.pat_spans = move pat_spans
+    sc.near_cache = move near_cache
 }
 
 priv fn scratch_restore_outputs(

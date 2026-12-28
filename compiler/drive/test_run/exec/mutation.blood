@@ -27,7 +27,7 @@ priv fn k2_mutation_status(stop: blood.runner.TestStop) -> str {
         .Complete => "survived"
         .Crash => "crash"
         .Timeout => "timeout"
-        .Gap | .Drift => "error"
+        .Gap | .Drift | .Skipped => "error"
     }
 }
 

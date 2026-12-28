@@ -3,25 +3,29 @@ namespace compiler;
 
 /// Debug emission mode: `Off` (Release/default), `Profile` (`blood profile`: `LineTablesOnly`,
 /// `uwtable` for `.eh_frame` CFI, and a frame pointer in every frame), `Lines` (`blood build
-/// --symbols`: `LineTablesOnly` `!dbg` rows and `uwtable` while keeping `"frame-pointer"="non-leaf"`),
+/// --symbols`: `FullDebug` `!dbg` rows and `uwtable` while keeping `"frame-pointer"="non-leaf"`),
 /// or `Strip` (no DWARF line tables; collapses every trap site and blame-function-name reference
 /// onto a single shared anonymous constant `@.site_anon` / `@.fn_anon` while keeping exact trap
 /// kinds and unwinding).
 @derive(Eq, bind.Pack, Copy)
 pub enum LocateMode { Off, Profile, Lines, Strip }
-/// Whether `mode` writes `LineTablesOnly` metadata from each unit's `UnitSource`.
+/// Whether `mode` writes DWARF metadata from each unit's `UnitSource`.
 pub fn locate_line_tables(mode: LocateMode) -> bool { mode is LocateMode.Profile | LocateMode.Lines }
 /// 1-based source `(line, col)` for one BIR `origin` expr id (`(0, 0)` = missing span).
 @derive(Eq, Hash, bind.Pack, Copy)
 pub struct SourceLineCol { line: u32, col: u32 }
+/// The innermost presentation binder at each expression and its enclosing
+/// binder. The sentinel std.u32.MAX denotes the subprogram.
+@derive(Eq, bind.Pack)
+pub struct SourceScopes { expr: Vec<u32> = [], parent: Vec<u32> = [] }
+
 /// Repo-relative source metadata attached to a unit or `UnitLeaf`: a located trap site reads
 /// `file` and `expr_locs`, and a line-table build (`locate_line_tables`) names every row from them.
 /// `dir` is the absolute directory `file` is relative to, which a `LocateMode.Lines` compile unit
 /// states as its `DW_AT_comp_dir`; it stays empty wherever no debugger opens the source.
 @derive(Eq)
-pub struct UnitSource { file: str, name: str, line: u32 = 0, expr_locs: Vec<SourceLineCol> = [], dir: str = "", coverage_base: Option<u64> = Option.None }
-/// Source metadata is stored in sealed libraries. Coverage placement belongs only to a native
-/// emission and is deliberately absent from this wire format; emission keys hash it separately.
+pub struct UnitSource { file: str, name: str, line: u32 = 0, expr_locs: Vec<SourceLineCol> = [], dir: str = "", locals: Vec<str> = [], scopes: SourceScopes = SourceScopes {}, layer_methods: Vec<(str, u32, u32)> = [], explicit_params: u32 = std.u32.MAX, coverage_base: Option<u64> = Option.None }
+/// Coverage placement belongs to native emission, not the sealed library wire format.
 impl bind.Pack for UnitSource {
     fn pack(x: Self, mut out: buf<u8>) {
         bind.Pack.pack(x.file, mut out)
@@ -29,6 +33,10 @@ impl bind.Pack for UnitSource {
         bind.Pack.pack(x.line, mut out)
         bind.Pack.pack(x.expr_locs, mut out)
         bind.Pack.pack(x.dir, mut out)
+        bind.Pack.pack(x.locals, mut out)
+        bind.Pack.pack(x.scopes, mut out)
+        bind.Pack.pack(x.layer_methods, mut out)
+        bind.Pack.pack(x.explicit_params, mut out)
     }
     fn unpack(bytes: [u8], mut r: bind.Reader) -> UnitSource fails { Malformed } {
         bind.enter(mut r)?
@@ -38,7 +46,11 @@ impl bind.Pack for UnitSource {
         let line: u32 = bind.Pack.unpack(bytes, mut r)?
         let expr_locs: Vec<SourceLineCol> = bind.Pack.unpack(bytes, mut r)?
         let dir: str = bind.Pack.unpack(bytes, mut r)?
-        UnitSource { file, name, line, expr_locs, dir }
+        let locals: Vec<str> = bind.Pack.unpack(bytes, mut r)?
+        let scopes: SourceScopes = bind.Pack.unpack(bytes, mut r)?
+        let layer_methods: Vec<(str, u32, u32)> = bind.Pack.unpack(bytes, mut r)?
+        let explicit_params: u32 = bind.Pack.unpack(bytes, mut r)?
+        UnitSource { file, name, line, expr_locs, dir, locals, scopes, layer_methods, explicit_params }
     }
 }
 /// Normalize a repo-relative path for `!DIFile(filename: ..., directory: "")` and located trap

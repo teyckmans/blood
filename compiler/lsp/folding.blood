@@ -1,4 +1,4 @@
-/// Pure single-pass LSP 3.17 folding-range scanner for Blood source text.
+/// Pure linear-time LSP 3.17 folding-range scanner for Blood source text.
 ///
 /// Scans UTF-8 bytes iteratively (`O(n)` time, zero recursion) using a single typed delimiter
 /// stack (including `${...}` interpolation boundaries) so arbitrarily deep nesting cannot
@@ -13,8 +13,8 @@
 /// Delimiters inside ordinary `"..."` strings (including backslash escapes, `$$`, and nested
 /// `${...}` interpolation holes), multiline `"""..."""` block strings, `b"..."`/`c"..."`
 /// strings, `r"..."`/`r#"..."#` raw strings (with unbounded `#` delimiter counts, matching
-/// `compiler/syntax/parse_string_scan.blood`), valid single-line character literals, and `//` line
-/// comments are ignored. Blood has no `/* ... */` block comments (`compiler/syntax/parse_lex.blood`),
+/// `compiler/syntax/parse/string/scan.blood`), valid single-line character literals, and `//` line
+/// comments are ignored. Blood has no `/* ... */` block comments (`compiler/syntax/parse/lex.blood`),
 /// so `/` not followed by `/` is scanned as an ordinary character. Unmatched or mismatched closing
 /// delimiters and unclosed openers or strings at EOF are ignored cleanly.
 ///
@@ -25,29 +25,20 @@ namespace blood.lsp;
 /// Maximum number of `FoldingRange` entries returned by one `compute_folding_ranges` call.
 pub const FOLDING_RANGE_CAP: u64 = 4_096u64
 
-const FOLD_TAB: u8 = 9u8
-const FOLD_LF: u8 = 10u8
-const FOLD_CR: u8 = 13u8
-const FOLD_SPACE: u8 = 32u8
-const FOLD_QUOTE: u8 = 34u8
-const FOLD_HASH: u8 = 35u8
-const FOLD_DOLLAR: u8 = 36u8
-const FOLD_APOS: u8 = 39u8
-const FOLD_LPAREN: u8 = 40u8
-const FOLD_RPAREN: u8 = 41u8
-const FOLD_PLUS: u8 = 43u8
-const FOLD_SLASH: u8 = 47u8
-const FOLD_LBRACKET: u8 = 91u8
-const FOLD_BACKSLASH: u8 = 92u8
-const FOLD_RBRACKET: u8 = 93u8
-const FOLD_UNDERSCORE: u8 = 95u8
-const FOLD_LOWER_B: u8 = 98u8
-const FOLD_LOWER_C: u8 = 99u8
-const FOLD_LOWER_R: u8 = 114u8
-const FOLD_LOWER_U: u8 = 117u8
-const FOLD_LOWER_X: u8 = 120u8
-const FOLD_LBRACE: u8 = 123u8
-const FOLD_RBRACE: u8 = 125u8
+priv const FOLD_QUOTE: u8 = 34
+priv const FOLD_HASH: u8 = 35
+priv const FOLD_DOLLAR: u8 = 36
+priv const FOLD_APOS: u8 = 39
+priv const FOLD_LPAREN: u8 = 40
+priv const FOLD_RPAREN: u8 = 41
+priv const FOLD_LBRACKET: u8 = 91
+priv const FOLD_RBRACKET: u8 = 93
+priv const FOLD_UNDERSCORE: u8 = 95
+priv const FOLD_LOWER_B: u8 = 98
+priv const FOLD_LOWER_C: u8 = 99
+priv const FOLD_LOWER_R: u8 = 114
+priv const FOLD_LBRACE: u8 = 123
+priv const FOLD_RBRACE: u8 = 125
 
 @derive(Copy)
 enum FoldMode {
@@ -55,7 +46,6 @@ enum FoldMode {
     StrInterp,
     StrPlain,
     BlockStr,
-    RawStr,
 }
 
 @derive(std.Eq, Copy)
@@ -73,28 +63,35 @@ struct FoldOpenDelim {
     line: u64,
 }
 
-@derive(Copy)
-struct FoldRawOpen {
-    hashes: u64,
-    body_start: u64,
+priv fn fold_is_ident_start(b: u8) -> bool {
+    std.text.is_ascii_alpha(b) || b == FOLD_UNDERSCORE
 }
 
 fn fold_is_ident_byte(b: u8) -> bool {
     std.text.is_ascii_alnum(b) || b == FOLD_UNDERSCORE
 }
 
-fn fold_is_hex(b: u8) -> bool {
-    std.text.is_ascii_digit(b)
-        || (b >= 'A' && b <= 'F')
-        || (b >= 'a' && b <= 'f')
-}
-
 fn fold_skip_eol(text: str, i: u64, n: u64) -> u64 {
-    if text.byte(i) == FOLD_CR && i + 1u64 < n && text.byte(i + 1u64) == FOLD_LF {
+    if text.byte(i) == LSP_CR && i + 1 < n && text.byte(i + 1) == LSP_LF {
         i + 2u64
     } else {
         i + 1u64
     }
+}
+
+priv fn fold_count_lines(text: str, lo: u64, hi: u64) -> u64 {
+    let lines: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b: u8 = text.byte(i)
+        if b == LSP_LF || b == LSP_CR {
+            i = fold_skip_eol(text, i, hi)
+            lines += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    lines
 }
 
 fn fold_skip_escape(text: str, i: u64, n: u64) -> u64 {
@@ -102,7 +99,7 @@ fn fold_skip_escape(text: str, i: u64, n: u64) -> u64 {
         return i + 1u64
     }
     let next: u8 = text.byte(i + 1u64)
-    if next == FOLD_LF || next == FOLD_CR {
+    if next == LSP_LF || next == LSP_CR {
         // Leave the line break for the main loop so line numbering stays accurate.
         i + 1u64
     } else {
@@ -115,87 +112,10 @@ fn fold_is_block_str_open(text: str, lo: u64, n: u64) -> bool {
         return false
     }
     let j: u64 = lo + 3u64
-    while j < n && (text.byte(j) == FOLD_SPACE || text.byte(j) == FOLD_TAB) {
+    while j < n && (text.byte(j) == LSP_SPACE || text.byte(j) == LSP_TAB) {
         j += 1u64
     }
-    j == n || text.byte(j) == FOLD_LF || text.byte(j) == FOLD_CR
-}
-
-fn fold_try_raw_str_open(text: str, lo: u64, n: u64) -> Option<FoldRawOpen> {
-    let j: u64 = lo + 1u64
-    let hashes: u64 = 0u64
-    while j < n && text.byte(j) == FOLD_HASH {
-        j += 1u64
-        hashes += 1u64
-    }
-    if j < n && text.byte(j) == FOLD_QUOTE {
-        Option.Some(FoldRawOpen { hashes, body_start: j + 1u64 })
-    } else {
-        Option.None
-    }
-}
-
-fn fold_try_char_end(text: str, lo: u64, n: u64) -> Option<u64> {
-    let i: u64 = lo + 1u64
-    if i >= n {
-        return .None
-    }
-    let c: u8 = text.byte(i)
-    if c == FOLD_APOS || c == FOLD_LF || c == FOLD_CR {
-        return .None
-    }
-    if c == FOLD_BACKSLASH {
-        let j: u64 = i + 1u64
-        if j >= n {
-            return .None
-        }
-        let esc: u8 = text.byte(j)
-        if esc == FOLD_LF || esc == FOLD_CR {
-            return .None
-        }
-        if esc == FOLD_LOWER_X {
-            if j + 3u64 < n
-                && fold_is_hex(text.byte(j + 1u64))
-                && fold_is_hex(text.byte(j + 2u64))
-                && text.byte(j + 3u64) == FOLD_APOS
-            {
-                return .Some(j + 4u64)
-            }
-            return .None
-        }
-        if esc == FOLD_LOWER_U && j + 1u64 < n && text.byte(j + 1u64) == FOLD_LBRACE {
-            let digits: u64 = if j + 2u64 < n && text.byte(j + 2u64) == FOLD_PLUS {
-                j + 3u64
-            } else {
-                j + 2u64
-            }
-            let k: u64 = digits
-            let count: u64 = 0u64
-            while k < n && count < 6u64 && fold_is_hex(text.byte(k)) {
-                k += 1u64
-                count += 1u64
-            }
-            if count > 0u64 && k + 1u64 < n && text.byte(k) == FOLD_RBRACE && text.byte(k + 1u64) == FOLD_APOS {
-                return .Some(k + 2u64)
-            }
-            return .None
-        }
-        if j + 1u64 < n && text.byte(j + 1u64) == FOLD_APOS {
-            return .Some(j + 2u64)
-        }
-        return .None
-    }
-    if c < 128u8 {
-        if i + 1u64 < n && text.byte(i + 1u64) == FOLD_APOS {
-            return .Some(i + 2u64)
-        }
-        return .None
-    }
-    let step: u64 = std.text.scalar_len(c)
-    if step >= 2u64 && i + step < n && text.byte(i + step) == FOLD_APOS {
-        return .Some(i + step + 1u64)
-    }
-    Option.None
+    j == n || text.byte(j) == LSP_LF || text.byte(j) == LSP_CR
 }
 
 fn fold_push(mut out: Vec<FoldingRange>, start_line: u64, end_line: u64, move kind: Option<str>) {
@@ -264,7 +184,7 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
     let at_line_start: bool = true
     let block_line_start: bool = false
     let prev_was_ident: bool = false
-    let raw_hashes: u64 = 0u64
+    let bytes: [u8] = text
     let has_comment_run: bool = false
     let comment_start: u64 = 0u64
     let comment_end: u64 = 0u64
@@ -274,17 +194,17 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
         let cur_mode: FoldMode = mode
         match cur_mode {
             FoldMode.Code => {
-                if b == FOLD_LF || b == FOLD_CR {
+                if b == LSP_LF || b == LSP_CR {
                     i = fold_skip_eol(text, i, n)
                     line += 1u64
                     at_line_start = true
                     prev_was_ident = false
-                } else if b == FOLD_SPACE || b == FOLD_TAB {
+                } else if b == LSP_SPACE || b == LSP_TAB {
                     i += 1u64
                     prev_was_ident = false
-                } else if b == FOLD_SLASH && i + 1u64 < n && text.byte(i + 1u64) == FOLD_SLASH {
+                } else if b == LSP_SLASH && i + 1 < n && text.byte(i + 1) == LSP_SLASH {
                     let k: u64 = i + 2u64
-                    while k < n && text.byte(k) != FOLD_LF && text.byte(k) != FOLD_CR {
+                    while k < n && text.byte(k) != LSP_LF && text.byte(k) != LSP_CR {
                         k += 1u64
                     }
                     if at_line_start && interp_depth == 0u64 {
@@ -314,17 +234,28 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     at_line_start = false
                     prev_was_ident = false
                 } else if b == FOLD_LOWER_R && !prev_was_ident {
-                    match fold_try_raw_str_open(text, i, n) {
-                        .Some(opened) => {
-                            raw_hashes = opened.hashes
-                            mode = FoldMode.RawStr
+                    if i + 2 < n && text.byte(i + 1) == FOLD_HASH && fold_is_ident_start(text.byte(i + 2)) {
+                        // Consume `r#<ident>` as one identifier token so escaped tags such as
+                        // `r#r"..."`, `r#b"..."`, and `r#c"..."` scan their adjacent literal as
+                        // an ordinary or block string (matching `compiler/syntax/parse/lex.blood`).
+                        let j = i + 3
+                        while j < n && fold_is_ident_byte(text.byte(j)) {
+                            j += 1
+                        }
+                        prev_was_ident = true
+                        i = j
+                    } else {
+                        let q: u64 = blood.raw_string_quote(bytes, i)
+                        if q != 0u64 {
+                            // Unterminated raw string consumes to EOF (matching prior RawStr mode).
+                            let end: u64 = (try blood.raw_string_scan_end(bytes, i)).ok() ?? n
+                            if end < n { line += fold_count_lines(text, q + 1u64, end) }
                             prev_was_ident = false
-                            i = opened.body_start
-                        },
-                        .None => {
+                            i = end
+                        } else {
                             prev_was_ident = true
                             i += 1u64
-                        },
+                        }
                     }
                     at_line_start = false
                 } else if (b == FOLD_LOWER_B || b == FOLD_LOWER_C)
@@ -337,10 +268,7 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     prev_was_ident = false
                     i += 2u64
                 } else if b == FOLD_APOS {
-                    i = match fold_try_char_end(text, i, n) {
-                        .Some(end_pos) => end_pos,
-                        .None => i + 1u64,
-                    }
+                    i = (try blood.string_token_end(text, i, FOLD_APOS)).ok() ?? (i + 1u64)
                     at_line_start = false
                     prev_was_ident = false
                 } else if b == FOLD_LBRACE {
@@ -409,7 +337,7 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     at_line_start = false
                     prev_was_ident = false
                     i += 1u64
-                } else if b == FOLD_BACKSLASH {
+                } else if b == LSP_BACKSLASH {
                     i = fold_skip_escape(text, i, n)
                 } else if b == FOLD_DOLLAR && i + 1u64 < n {
                     let next: u8 = text.byte(i + 1u64)
@@ -425,7 +353,7 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     } else {
                         i += 1u64
                     }
-                } else if b == FOLD_LF || b == FOLD_CR {
+                } else if b == LSP_LF || b == LSP_CR {
                     i = fold_skip_eol(text, i, n)
                     line += 1u64
                 } else {
@@ -438,9 +366,9 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     at_line_start = false
                     prev_was_ident = false
                     i += 1u64
-                } else if b == FOLD_BACKSLASH {
+                } else if b == LSP_BACKSLASH {
                     i = fold_skip_escape(text, i, n)
-                } else if b == FOLD_LF || b == FOLD_CR {
+                } else if b == LSP_LF || b == LSP_CR {
                     i = fold_skip_eol(text, i, n)
                     line += 1u64
                 } else {
@@ -448,11 +376,11 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                 }
             },
             FoldMode.BlockStr => {
-                if b == FOLD_LF || b == FOLD_CR {
+                if b == LSP_LF || b == LSP_CR {
                     i = fold_skip_eol(text, i, n)
                     line += 1u64
                     block_line_start = true
-                } else if block_line_start && (b == FOLD_SPACE || b == FOLD_TAB) {
+                } else if block_line_start && (b == LSP_SPACE || b == LSP_TAB) {
                     i += 1u64
                 } else if block_line_start
                     && b == FOLD_QUOTE
@@ -467,7 +395,7 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     i += 3u64
                 } else {
                     block_line_start = false
-                    if b == FOLD_BACKSLASH {
+                    if b == LSP_BACKSLASH {
                         i = fold_skip_escape(text, i, n)
                     } else if b == FOLD_DOLLAR && i + 1u64 < n {
                         let next: u8 = text.byte(i + 1u64)
@@ -486,27 +414,6 @@ pub fn compute_folding_ranges(text: str) -> Vec<FoldingRange> {
                     } else {
                         i += 1u64
                     }
-                }
-            },
-            FoldMode.RawStr => {
-                if b == FOLD_QUOTE {
-                    let k: u64 = 0u64
-                    while k < raw_hashes && i + 1u64 + k < n && text.byte(i + 1u64 + k) == FOLD_HASH {
-                        k += 1u64
-                    }
-                    if k == raw_hashes {
-                        i = i + 1u64 + raw_hashes
-                        mode = FoldMode.Code
-                        at_line_start = false
-                        prev_was_ident = false
-                    } else {
-                        i = i + 1u64 + k
-                    }
-                } else if b == FOLD_LF || b == FOLD_CR {
-                    i = fold_skip_eol(text, i, n)
-                    line += 1u64
-                } else {
-                    i += 1u64
                 }
             },
         }

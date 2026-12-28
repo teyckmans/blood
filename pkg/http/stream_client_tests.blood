@@ -16,6 +16,7 @@ priv enum ScReadStep {
     Data { bytes: Vec<u8> },
     Eof,
     Timeout,
+    TimeoutErr { phase: TimeoutPhase },
     TlsErr { kind: TlsErrorKind, detail: str },
 }
 
@@ -102,6 +103,7 @@ priv service ScTlsCtrl {
     fn push_bytes(b: [u8]);
     fn push_eof();
     fn push_timeout();
+    fn push_timeout_err(phase: TimeoutPhase);
     fn push_err(kind: TlsErrorKind, detail: str);
     fn set_eof_when_empty(v: bool);
     fn set_connect_alpn(alpn: TlsAlpn);
@@ -170,6 +172,12 @@ priv layer ScTlsCtrlMem: ScTlsCtrl {
     fn push_timeout() {
         std.sync.Shared.with_mutex<ScTlsState, ()>(state, |mut st: ScTlsState| {
             st.reads.push(ScReadStep.Timeout)
+        })
+    }
+
+    fn push_timeout_err(phase: TimeoutPhase) {
+        std.sync.Shared.with_mutex<ScTlsState, ()>(state, { mut st: ScTlsState =>
+            st.reads.push(ScReadStep.TimeoutErr { phase })
         })
     }
 
@@ -341,6 +349,9 @@ priv layer ScTlsCtrlMem: ScTlsCtrl {
                     match st.reads[idx] {
                         ScReadStep.Eof => Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.Some([]) },
                         ScReadStep.Timeout => Result<Option<Vec<u8>>, ClientError>.Ok { value: Option.None },
+                        ScReadStep.TimeoutErr { phase } => .Err(ClientError.Request {
+                            method: .Get, url: "", kind: .Timeout { phase },
+                        }),
                         ScReadStep.TlsErr { kind, detail } => Result<Option<Vec<u8>>, ClientError>.Err {
                             error: ClientError.Request {
                                 method: Method.Get,
@@ -511,6 +522,8 @@ priv enum ScNetStep {
     Data { text: str },
     Eagain,
     Eintr,
+    TimedOut,
+    Errno { code: i32 },
     Eof,
 }
 
@@ -522,6 +535,8 @@ priv struct ScNetState {
     connect_cursor: u64,
     send_eagain: u64,
     send_eintr: u64,
+    send_errno: i32,
+    poll_errno: i32,
     sent: Vec<u8>,
     pending: std.bytes.Bytes,
     recvs: Vec<ScNetStep>,
@@ -529,6 +544,8 @@ priv struct ScNetState {
     recv_avails: Vec<u64>,
     poll_waits: u64,
     poll_eintr: u64,
+    connect_advance: bool,
+    connect_timeouts_ns: Vec<u64>,
 }
 
 priv fn sc_net_state_new() -> ScNetState {
@@ -540,6 +557,8 @@ priv fn sc_net_state_new() -> ScNetState {
         connect_cursor: 0u64,
         send_eagain: 0u64,
         send_eintr: 0u64,
+        send_errno: 0i32,
+        poll_errno: 0i32,
         sent: [],
         pending: std.bytes.Bytes.new(),
         recvs: [],
@@ -547,6 +566,8 @@ priv fn sc_net_state_new() -> ScNetState {
         recv_avails: [],
         poll_waits: 0u64,
         poll_eintr: 0u64,
+        connect_advance: false,
+        connect_timeouts_ns: [],
     }
 }
 
@@ -554,9 +575,13 @@ priv shareable service ScNetCtrl {
     fn reset();
     fn set_send_faults(eagain: u64, eintr: u64);
     fn set_poll_eintr(n: u64);
+    fn set_io_errno(send_errno: i32, poll_errno: i32);
     fn push_connect_outcome(code: u8);
+    fn set_connect_advance(on: bool);
+    fn connect_advance_enabled() -> bool;
+    fn connect_timeouts_ns() -> Vec<u64>;
     fn push_recv(step: ScNetStep);
-    fn on_connect() -> i32 fails { std.sys.IoError };
+    fn on_connect(timeout_ns: u64, has_timeout: bool) -> i32 fails { std.sys.IoError };
     fn on_send(data: [u8]) -> u64 fails { std.sys.IoError };
     fn on_recv(avail: u64) -> ScNetStep;
     fn on_poll_wait() -> u64 fails { std.sys.IoError };
@@ -586,17 +611,39 @@ priv layer ScNetCtrlMem: ScNetCtrl {
         std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.poll_eintr = n })
     }
 
+    fn set_io_errno(send_errno: i32, poll_errno: i32) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, { mut st: ScNetState =>
+            st.send_errno = send_errno; st.poll_errno = poll_errno
+        })
+    }
+
     fn push_connect_outcome(code: u8) {
         std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.connect_outcomes.push(code) })
+    }
+
+    fn set_connect_advance(on: bool) {
+        std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.connect_advance = on })
+    }
+
+    fn connect_advance_enabled() -> bool {
+        std.sync.Shared.with_mutex<ScNetState, bool>(state, |mut st: ScNetState| -> bool { st.connect_advance })
+    }
+
+    fn connect_timeouts_ns() -> Vec<u64> {
+        std.sync.Shared.with_mutex<ScNetState, Vec<u64>>(state, |mut st: ScNetState| -> Vec<u64> {
+            st.connect_timeouts_ns.clone()
+        })
     }
 
     fn push_recv(step: ScNetStep) {
         std.sync.Shared.with_mutex<ScNetState, ()>(state, |mut st: ScNetState| { st.recvs.push(step.clone()) })
     }
 
-    fn on_connect() -> i32 fails { std.sys.IoError } {
+    fn on_connect(timeout_ns: u64, has_timeout: bool) -> i32 fails { std.sys.IoError } {
+        let _ = has_timeout
         let (code, fd): (u8, i32) = std.sync.Shared.with_mutex<ScNetState, (u8, i32)>(state, |mut st: ScNetState| -> (u8, i32) {
             st.connect_count += 1u64
+            st.connect_timeouts_ns.push(timeout_ns)
             let c: u8 = if st.connect_cursor < st.connect_outcomes.len() {
                 let idx: u64 = st.connect_cursor
                 st.connect_cursor += 1u64
@@ -618,21 +665,25 @@ priv layer ScNetCtrlMem: ScNetCtrl {
     }
 
     fn on_send(data: [u8]) -> u64 fails { std.sys.IoError } {
-        let code: (u8, u64) = std.sync.Shared.with_mutex<ScNetState, (u8, u64)>(state, |mut st: ScNetState| -> (u8, u64) {
+        let code: (i32, u64) = std.sync.Shared.with_mutex<ScNetState, (i32, u64)>(state, |mut st: ScNetState| -> (i32, u64) {
             if st.send_eintr > 0u64 {
                 st.send_eintr -= 1u64
-                return (1u8, 0u64)
+                return (std.os.EINTR, 0u64)
             }
             if st.send_eagain > 0u64 {
                 st.send_eagain -= 1u64
-                return (2u8, 0u64)
+                return (std.os.EAGAIN, 0u64)
+            }
+            if st.send_errno != 0i32 && st.sent.len() > 0u64 {
+                return (st.send_errno, 0u64)
             }
             let take: u64 = std.num.min<u64>(16u64, data.len)
             st.sent.push_bytes(data[0u64..take])
-            (0u8, take)
+            (0i32, take)
         })
-        if code.0 == 1u8 { fail std.sys.io_of(std.os.EINTR, "mock send eintr") }
-        if code.0 == 2u8 { fail std.sys.io_of(std.os.EAGAIN, "mock send eagain") }
+        if code.0 == std.os.EINTR { fail std.sys.io_of(std.os.EINTR, "mock send eintr") }
+        if code.0 == std.os.EAGAIN { fail std.sys.io_of(std.os.EAGAIN, "mock send eagain") }
+        if code.0 != 0i32 { fail std.sys.io_of(code.0, "mock send errno") }
         code.1
     }
 
@@ -664,16 +715,17 @@ priv layer ScNetCtrlMem: ScNetCtrl {
     }
 
     fn on_poll_wait() -> u64 fails { std.sys.IoError } {
-        let eintr: bool = std.sync.Shared.with_mutex<ScNetState, bool>(state, |mut st: ScNetState| -> bool {
+        let code: i32 = std.sync.Shared.with_mutex<ScNetState, i32>(state, |mut st: ScNetState| -> i32 {
             st.poll_waits += 1u64
             if st.poll_eintr > 0u64 {
                 st.poll_eintr -= 1u64
-                true
+                std.os.EINTR
             } else {
-                false
+                st.poll_errno
             }
         })
-        if eintr { fail std.sys.io_of(std.os.EINTR, "mock poll eintr") }
+        if code == std.os.EINTR { fail std.sys.io_of(std.os.EINTR, "mock poll eintr") }
+        if code != 0i32 { fail std.sys.io_of(code, "mock poll errno") }
         1u64
     }
 
@@ -706,13 +758,31 @@ priv layer ScNetCtrlMem: ScNetCtrl {
     }
 }
 
-priv layer ScMockNet: std.sys.Net needs { ScNetCtrl } {
+priv fn sc_timeout_parts(timeout: Option<std.os.Timespec>) -> (u64, bool) {
+    match timeout {
+        .Some(ts) => ((ts.sec * 1000000000i64 + ts.nsec).to_u64(), true),
+        .None => (0u64, false),
+    }
+}
+
+priv layer ScMockNet: std.sys.Net needs { ScNetCtrl, std.sys.Clock } {
     fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
-        std.os.from_raw(ScNetCtrl.on_connect()?)
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+        let (ns, has): (u64, bool) = sc_timeout_parts(timeout)
+        let raw: i32 = try {
+            ScNetCtrl.on_connect(ns, has)?
+        } catch {
+            err => {
+                if err.kind is std.sys.IoKind.TimedOut && has && ScNetCtrl.connect_advance_enabled() {
+                    std.sys.Clock.sleep(std.time.nanos(ns))
+                }
+                fail err
+            },
+        }
+        std.os.from_raw(raw)
     }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
@@ -733,6 +803,8 @@ priv layer ScMockNet: std.sys.Net needs { ScNetCtrl } {
             ScNetStep.Eof => 0u64,
             ScNetStep.Eagain => fail std.sys.io_of(std.os.EAGAIN, "mock recv eagain"),
             ScNetStep.Eintr => fail std.sys.io_of(std.os.EINTR, "mock recv eintr"),
+            ScNetStep.TimedOut => fail std.sys.io_of(std.os.ETIMEDOUT, "mock recv etimedout"),
+            ScNetStep.Errno { code } => fail std.sys.io_of(code, "mock recv errno"),
             ScNetStep.Data { text } => {
                 into.push_str(text)
                 text.len
@@ -1062,9 +1134,6 @@ priv fn sc_is_transport(err: ClientError) -> bool {
 priv fn sc_is_insecure(err: ClientError) -> bool {
     err is ClientError.Request { kind: RequestError.Insecure, .. }
 }
-priv fn sc_is_connect(err: ClientError) -> bool {
-    err is ClientError.Request { kind: RequestError.Connect { .. }, .. }
-}
 priv fn sc_is_timeout(err: ClientError, want: TimeoutPhase) -> bool {
     match err {
         ClientError.Request { kind: RequestError.Timeout { phase }, .. } => phase == want,
@@ -1109,7 +1178,7 @@ test "stream client enforces connect header idle and total deadlines and closes 
             }
             assert hdr_to && ScTlsCtrl.stats().1 == 1u64
 
-            // 3. Idle body read timeout maps to TimeoutPhase.Idle and closes TLS stream.
+            // 3. Idle body read timeout maps to TimeoutPhase.Idle and leaves TLS stream open until close.
             ScTlsCtrl.reset()
             ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
             std.sys.Clock.Test.reset()
@@ -1126,8 +1195,9 @@ test "stream client enforces connect header idle and total deadlines and closes 
                 } catch {
                     err => sc_is_timeout(err, TimeoutPhase.Idle),
                 }
-                assert idle_to && si.is_closed() && ScTlsCtrl.stats().1 == 1u64
+                assert idle_to && !si.is_closed() && !si.is_done() && ScTlsCtrl.stats().1 == 0u64
             }
+            assert ScTlsCtrl.stats().1 == 1u64
 
             // 4. Total deadline tighter than idle maps to TimeoutPhase.Total.
             ScTlsCtrl.reset()
@@ -1156,6 +1226,17 @@ test "stream client rejects smuggling malformed chunks oversized headers truncat
     provide { ScTlsCtrlMem, ScNetCtrlMem } {
         provide { ScMockTls, ScMockNet, ScMockPoll, std.sys.Clock.Fixed, ScMockLookup } {
             let req: ClientRequest = ClientRequest.get("https://api.example.test/x")
+
+            // 0. Header bytes that are not UTF-8 reach `headers` as sent.
+            ScTlsCtrl.reset()
+            ScTlsCtrl.push_bytes(b"HTTP/1.1 999 Denied\r\nX-Name: caf\xe9\r\nContent-Length: 2\r\n\r\nno")
+            {
+                let s0 = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?
+                defer HttpStream.close(move s0)
+                assert s0.reply_head().status == 999 && s0.headers().get_bytes("X-Name") == .Some(b"caf\xe9")
+                assert s0.raw_headers().starts_with("X-Name: caf\u{fffd}\r\n")
+                assert sc_chunk_str(s0.next_chunk()?) == "no"
+            }
 
             // 1. Transfer-Encoding + Content-Length smuggling rejected.
             ScTlsCtrl.reset()
@@ -1433,7 +1514,7 @@ test "stream client streams over plain TCP fd with EAGAIN EINTR and enforces cle
                 HttpStream.close(move s)
                 false
             } catch {
-                err => sc_is_connect(err),
+                err => err is .Request { kind: .PrivateAddress, .. },
             }
             assert ssrf
 
@@ -1729,9 +1810,10 @@ priv layer ScHookNet: std.sys.Net needs { ScNetCtrl, ScHookCtrl } {
     fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
-    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
+    fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         ScHookCtrl.fire_connect()
-        std.os.from_raw(ScNetCtrl.on_connect()?)
+        let (ns, has): (u64, bool) = sc_timeout_parts(timeout)
+        std.os.from_raw(ScNetCtrl.on_connect(ns, has)?)
     }
     fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
@@ -1751,6 +1833,8 @@ priv layer ScHookNet: std.sys.Net needs { ScNetCtrl, ScHookCtrl } {
             ScNetStep.Eof => 0u64,
             ScNetStep.Eagain => fail std.sys.io_of(std.os.EAGAIN, "mock recv eagain"),
             ScNetStep.Eintr => fail std.sys.io_of(std.os.EINTR, "mock recv eintr"),
+            ScNetStep.TimedOut => fail std.sys.io_of(std.os.ETIMEDOUT, "mock recv etimedout"),
+            ScNetStep.Errno { code } => fail std.sys.io_of(code, "mock recv errno"),
             ScNetStep.Data { text } => { into.push_str(text); text.len },
         }
     }
@@ -3926,6 +4010,196 @@ test "stream client TLS split-header reads and header formatting preserve payloa
             assert s.header("set-cookie") == Option.Some("sess=xyz789; HttpOnly")
             let body: Vec<u8> = s.read_all_bytes()?
             assert std.bytes.eq(body.view_of(), b"world")
+        }
+    }
+}
+
+test "stream client splits remaining connect deadline across IPv4 addresses" {
+    provide { ScNetCtrlMem, std.sys.Clock.Test, std.tasks.Tasks.Deterministic } {
+        provide { ScMockNet, ScMockPoll } {
+            let ms: u64 = 1_000_000u64
+            let addrs: Vec<str> = ["127.0.0.1", "127.0.0.2"]
+
+            // 1. First address times out after half the connect budget; second succeeds.
+            ScNetCtrl.reset()
+            std.sys.Clock.Test.reset()
+            ScNetCtrl.set_connect_advance(true)
+            ScNetCtrl.push_connect_outcome(1u8)
+            ScNetCtrl.push_connect_outcome(0u8)
+            let dl1: Option<StreamDeadline> = Option.Some(StreamDeadline { at_ns: 100u64 * ms, phase: TimeoutPhase.Connect })
+            let got1: Option<ClientError> = try {
+                let fd: std.os.Fd = stream_dial_addrs(addrs.clone(), 80u16, "h", dl1, Option.None, Method.Get, "/")?
+                std.sys.Net.close(move fd) ?? ()
+                Option.None
+            } catch { err => Option.Some(err) }
+            assert got1 is Option.None && ScNetCtrl.connect_timeouts_ns() == [50u64 * ms, 50u64 * ms]
+            assert ScNetCtrl.counts().0 == 2u64
+
+            // 2. Both addresses time out: connect phase preserved and both were dialed.
+            ScNetCtrl.reset()
+            std.sys.Clock.Test.reset()
+            ScNetCtrl.set_connect_advance(true)
+            ScNetCtrl.push_connect_outcome(1u8)
+            ScNetCtrl.push_connect_outcome(1u8)
+            let got2: Option<ClientError> = try {
+                let fd: std.os.Fd = stream_dial_addrs(addrs.clone(), 80u16, "h", dl1, Option.None, Method.Get, "/")?
+                std.sys.Net.close(move fd) ?? ()
+                Option.None
+            } catch { err => Option.Some(err) }
+            let conn_to: bool = match got2 {
+                Option.Some { value: err } => sc_is_timeout(err, TimeoutPhase.Connect),
+                Option.None => false,
+            }
+            assert conn_to && ScNetCtrl.connect_timeouts_ns() == [50u64 * ms, 50u64 * ms]
+
+            // 3. A Total deadline keeps TimeoutPhase.Total when both addresses time out.
+            ScNetCtrl.reset()
+            std.sys.Clock.Test.reset()
+            ScNetCtrl.set_connect_advance(true)
+            ScNetCtrl.push_connect_outcome(1u8)
+            ScNetCtrl.push_connect_outcome(1u8)
+            let dl3: Option<StreamDeadline> = Option.Some(StreamDeadline { at_ns: 100u64 * ms, phase: TimeoutPhase.Total })
+            let got3: Option<ClientError> = try {
+                let fd: std.os.Fd = stream_dial_addrs(addrs.clone(), 80u16, "h", dl3, Option.None, Method.Get, "/")?
+                std.sys.Net.close(move fd) ?? ()
+                Option.None
+            } catch { err => Option.Some(err) }
+            let total_to: bool = match got3 {
+                Option.Some { value: err } => sc_is_timeout(err, TimeoutPhase.Total),
+                Option.None => false,
+            }
+            assert total_to && ScNetCtrl.connect_timeouts_ns() == [50u64 * ms, 50u64 * ms]
+        }
+    }
+}
+
+test "stream client resumes next_chunk and next_sse after idle timeout and closes on for_each_sse or ETIMEDOUT" {
+    let idle_to = ClientTimeout { connect_ms: 0, headers_ms: 500, total_ms: 0, idle_ms: 20 }
+    let https_req = ClientRequest.get("https://api.example.test/events").with_timeout(idle_to)
+    let http_req = ClientRequest.get("http://api.example.test/events").with_timeout(idle_to)
+    let (step_15ms, step_0) = (std.time.nanos(15_000_000), std.time.nanos(0))
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            // 1. TLS next_chunk resumes across a split chunk-size line after TimeoutPhase.Idle.
+            ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScTlsCtrl.stats().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScTlsCtrl.push_str("\nhello\r\n0\r\n\r\n")
+                assert sc_chunk_str(s.next_chunk()?) == "hello" && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+            // 2. Plain-TCP next_chunk stays open across EAGAIN + idle timeout, then resumes and closes once.
+            ScNetCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" }); ScNetCtrl.push_recv(.Eagain)
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(205i32), http_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScNetCtrl.counts().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScNetCtrl.push_recv(.Data { text: "2\r\nok\r\n0\r\n\r\n" })
+                assert sc_chunk_str(s.next_chunk()?) == "ok" && s.is_closed() && s.is_done() && ScNetCtrl.counts().1 == 1
+            }
+            // 3. Fatal non-blocking recv ETIMEDOUT maps to Transport and closes (even with idle_ms == 0).
+            ScNetCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" }); ScNetCtrl.push_recv(.TimedOut)
+            let no_idle = ClientRequest.get("http://api.example.test/events").with_timeout(ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms: 0 })
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(206i32), no_idle, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_transport(err) })
+                assert s.is_closed() && s.is_done() && ScNetCtrl.counts().1 == 1
+            }
+            // 3b. http.Tls.read_within returning Err(RequestError.Timeout) is fatal (Transport) and closes the TLS stream.
+            for (idle_ms, phase) in [(20u64, TimeoutPhase.Idle), (20u64, TimeoutPhase.Total), (0u64, TimeoutPhase.Idle), (0u64, TimeoutPhase.Header)] {
+                ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"); ScTlsCtrl.push_timeout_err(phase)
+                let req = ClientRequest.get("https://api.example.test/events").with_timeout(ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms })
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), req, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_transport(err) })
+                assert s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+            // 4. next_sse preserves caller-owned SseParser state across a mid-event idle timeout.
+            ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+            ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nid: 9\ndata: hel")
+            {
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                let parser = SseParser.new(); std.sys.Clock.Test.set_step(step_15ms)
+                assert (try { let _ = s.next_sse(mut parser)?; false } catch { err => sc_is_timeout(err, .Idle) })
+                assert !s.is_closed() && !s.is_done() && ScTlsCtrl.stats().1 == 0
+                std.sys.Clock.Test.set_step(step_0); ScTlsCtrl.push_str("lo\n\n")
+                let .Some(ev) = s.next_sse(mut parser)? else { assert false; return }
+                assert ev.id == "9" && ev.data == "hello"
+            }
+            assert ScTlsCtrl.stats().1 == 1
+            // 5. for_each_sse and for_each_sse_with_cancel close on idle timeout (local SseParser is dropped).
+            for with_cancel in [false, true] {
+                ScTlsCtrl.reset(); std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(step_0)
+                ScTlsCtrl.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hel")
+                let s = HttpStream.open_tls(ScTlsCtrl.mint_open(), https_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                std.sys.Clock.Test.set_step(step_15ms)
+                let timed_out = if with_cancel {
+                    provide { std.tasks.Tasks.Deterministic } { scope {
+                        let tok = std.tasks.scope_token()
+                        try { s.for_each_sse_with_cancel(tok, { _ev => true })?; false } catch { err => sc_is_timeout(err, .Idle) }
+                    } }
+                } else {
+                    try { s.for_each_sse({ _ev => true })?; false } catch { err => sc_is_timeout(err, .Idle) }
+                }
+                assert timed_out && s.is_closed() && s.is_done() && ScTlsCtrl.stats().1 == 1
+            }
+        }
+    }
+}
+
+test "stream client maps post-connect socket and poll errors to Transport, not Connect" {
+    let post_req = ClientRequest.post("http://api.example.test/submit")
+    let get_req = ClientRequest.get("http://api.example.test/submit")
+    let codes = [std.os.ECONNREFUSED, std.os.EHOSTUNREACH, std.os.ENETUNREACH, std.os.EADDRNOTAVAIL]
+    provide { ScTlsCtrlMem, ScNetCtrlMem, std.sys.Clock.Test } {
+        provide { ScMockTls, ScMockNet, ScMockPoll, ScMockLookup } {
+            std.sys.Clock.Test.reset(); std.sys.Clock.Test.set_step(std.time.nanos(0))
+            // 1. Post-connect recv_upto and mid-request send_from errors stay non-retryable Transport for POST.
+            for code in codes {
+                ScNetCtrl.reset()
+                ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" })
+                ScNetCtrl.push_recv(.Errno { code })
+                {
+                    let s = HttpStream.open_fd(std.os.from_raw(210i32), post_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                    assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_transport(err) && !err.is_retryable() })
+                    assert s.is_closed() && ScNetCtrl.counts().1 == 1
+                }
+                ScNetCtrl.reset(); ScNetCtrl.set_io_errno(code, 0i32)
+                assert (try {
+                    let s = HttpStream.open_fd(std.os.from_raw(211i32), post_req, StreamConfig.default())?
+                    HttpStream.close(move s); false
+                } catch { err => sc_is_transport(err) && !err.is_retryable() })
+                assert ScNetCtrl.sent_str().len() == 16 && ScNetCtrl.counts().1 == 1
+            }
+            // 2. Post-connect Poll.wait error after EAGAIN also maps to non-retryable Transport for POST.
+            ScNetCtrl.reset(); ScNetCtrl.push_recv(.Eagain); ScNetCtrl.set_io_errno(0i32, std.os.ENETUNREACH)
+            assert (try {
+                let s = HttpStream.open_fd(std.os.from_raw(212i32), post_req, StreamConfig.default())?
+                HttpStream.close(move s); false
+            } catch { err => sc_is_transport(err) && !err.is_retryable() })
+            assert ScNetCtrl.counts().1 == 1
+            // 3. Idempotent GET still maps post-connect EHOSTUNREACH to retryable Transport.
+            ScNetCtrl.reset()
+            ScNetCtrl.push_recv(.Data { text: "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" })
+            ScNetCtrl.push_recv(.Errno { code: std.os.EHOSTUNREACH })
+            {
+                let s = HttpStream.open_fd(std.os.from_raw(213i32), get_req, StreamConfig.default())?; defer HttpStream.close(move s)
+                assert (try { let _ = s.next_chunk()?; false } catch { err => sc_is_transport(err) && err.is_retryable() })
+                assert s.is_closed() && ScNetCtrl.counts().1 == 1
+            }
+            // 4. Pre-wire TCP connect ECONNREFUSED remains retryable RequestError.Connect even for POST.
+            ScNetCtrl.reset(); ScNetCtrl.push_connect_outcome(2u8)
+            assert (try {
+                let s = HttpStream.open(post_req, StreamConfig { allow_http: true })?
+                HttpStream.close(move s); false
+            } catch { err => (err is ClientError.Request { kind: RequestError.Connect { .. }, .. }) && err.is_retryable() })
+            assert ScNetCtrl.sent_str().len() == 0
         }
     }
 }

@@ -14,10 +14,18 @@
 - Same-length literal and single-byte pivot-swap replacements patch in place, and character-class
   and literal paths use `u8x32` SIMD scans with reusable scratch output buffers.
 
+### Fixed
+
+- `-f w` and `\bword\b` on the fast fixed-string path now agree with the regex engine about stray UTF-8
+  continuation bytes (`\x80` to `\xbf`): the `s` in a Windows-1252 `it\x92s` is no longer a word of its own.
+
 ### Removed
 
 - Removed `--self-update` (along with `--check` and `--allow-downgrade`, shipped in 0.1.0); self-updates remain on
   the `blood` CLI only.
+- Removed the `-s` short flag for `--stdin` (it collided with legacy `sd` 0.7's `-s` fixed-strings flag and
+  silently ran regex mode on standard input). Use `--stdin` (or omit file operands) for standard input, and
+  `-F` / `--fixed-strings` for literal matching.
 
 ## 0.1.0 — 2026-12-10
 

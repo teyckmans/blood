@@ -71,8 +71,10 @@ pub struct ReadLineFileId {
 
 @derive(Eq, Copy)
 pub struct RegexFlags {
-    icase: bool = false,
-    multiline: bool = false,
+    pub icase: bool = false,
+    pub multiline: bool = false,
+    pub null_data: bool = false,
+    pub posix: bool = false,
 }
 
 pub enum ScriptSource {
@@ -133,7 +135,6 @@ pub enum RegexEngine {
     Dfa {
         matcher: regex.Matcher,
         pike: regex.Pike,
-        pike_end: Option<regex.Pike>,
         anchored_start: bool,
         icase: bool,
         multiline: bool,
@@ -151,6 +152,7 @@ pub struct CompiledRegex {
     has_captures: bool,
     icase: bool,
     multiline: bool,
+    nul_multiline: bool = false,
     anchored_start: bool,
     anchored_end: bool,
     prefilter_lit: std.bytes.Bytes,
@@ -330,7 +332,6 @@ pub struct Program {
     read_line_files: Vec<str>,
     num_range_slots: u32,
     quiet: bool,
-    uses_last_addr: bool,
     fast_plan: FastPlan,
 }
 
@@ -374,7 +375,6 @@ priv fn empty_program(quiet: bool) -> Program {
         read_line_files: [],
         num_range_slots: 0u32,
         quiet,
-        uses_last_addr: false,
         fast_plan: .None,
     }
 }

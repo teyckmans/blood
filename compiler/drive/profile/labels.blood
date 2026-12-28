@@ -46,9 +46,9 @@ priv fn prof_k2_sym_key(sym_hex: str, raw_sym: str) -> str {
 fn prof_k2_scan_object_bytes(
     bv: [u8],
     labels: ProfK2Labels,
-    bucket_of: Map<str, u8>,
+    bucket_of: Map<str, blood.emit.ShardBucket>,
     memo_of: Map<str, blood.Hash>,
-    mirrored: Map<u8, Set<blood.Hash>>,
+    mirrored: Map<blood.emit.ShardBucket, Set<blood.Hash>>,
     rt_hexes: Vec<str>,
     spill_fns: Set<str>,
     filter: str,
@@ -165,7 +165,7 @@ priv fn prof_k2_unit_names(link: blood.query.LinkInputs) -> Map<blood.link.UnitI
 /// The file a declared name was captured from. Keyed by the full `DefName`, package included,
 /// so two packages' same-named `priv` helpers never borrow each other's file.
 priv fn prof_k2_site_path(sites: ImportSites, name: blood_core.DefName) -> str {
-    if sites.names.get_view(name) is .Some(site) { return site.path.clone() }
+    if sites.names.get_view(name) is .Some(site) { return pkg_trap_short_path(name.pkg, site.path) ?? site.path.clone() }
     if query_unit_source(sites, name, blood.emit.SourceRequest.Traps) is .Some(src) { return src.file.clone() }
     ""
 }

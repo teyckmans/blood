@@ -67,12 +67,15 @@ typedef uint16_t blood_f16x2 __attribute__((vector_size(4)));
 #  define UI_LINUX_HAS_TEXT 0
 #endif
 
-// On ELF (Clang or GCC), emit SHT_LLVM_DEPENDENT_LIBRARIES (0x6fff4c04) records only when the
-// matching system headers were present above, so headless links never require desktop -dev libs.
-// Numeric `%0x6fff4c04` is portable across x86_64, aarch64, and 32-bit ARM gas.
+// On ELF (Clang or GCC), emit NUL-terminated `.blood.deplibs` records only when the matching
+// system headers were present above, so headless links never require desktop -dev libs. Using a
+// data section avoids inline asm, keeping external `-fno-gnu-inline-asm` builds working.
 #if defined(__ELF__) && (defined(__clang__) || defined(__GNUC__))
+#  define UI_LINUX_DEP_CAT_(a, b) a##b
+#  define UI_LINUX_DEP_CAT(a, b) UI_LINUX_DEP_CAT_(a, b)
 #  define UI_LINUX_DEP_LIB(lib) \
-     __asm__(".section .deplibs,\"MS\",%0x6fff4c04,1\n.asciz \"" lib "\"\n.previous")
+     static const char UI_LINUX_DEP_CAT(ui_linux_deplib_, __LINE__)[] \
+       __attribute__((used, section(".blood.deplibs"), aligned(1))) = lib
 #else
 #  define UI_LINUX_DEP_LIB(lib) extern int ui_linux_deplib_unused(void)
 #endif
@@ -128,6 +131,8 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
 #define UI_ATLAS_DIM    2048u
+// The most pixels a side the Linux host asks a GPU for, in an image or a window.
+#define UI_MAX_IMAGE_DIM 16384u
 #define UI_NO_CLIP      0xFFFFFFFFu
 
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
@@ -150,8 +155,9 @@ UiText        *ui_text_create(float scale);
 void           ui_text_destroy(UiText *t);
 // A changed backing scale starts the atlas and every sized face over.
 void           ui_text_set_scale(UiText *t, float scale);
-// Starts the atlas over when the last frame filled it; call before a frame's first shape.
-void           ui_text_begin_frame(UiText *t);
+// Starts the atlas over, and answers true, when a glyph has not fit or the scale or a face has changed
+// since the last call; every glyph shaped before it must be shaped again.
+bool           ui_text_begin_frame(UiText *t);
 bool           ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 // Shapes the runs of one layer into glyphs from out[start], each glyph clipped by a rect this
 // appends to clips; answers how many glyphs it wrote.
@@ -201,7 +207,15 @@ bool ui_gpu_post_next(UiGpu *g, UiLinuxPostPass fn, void *ctx);
 uint64_t blood_linux_post_next(uint64_t host, UiLinuxPostPass fn, void *ctx);
 
 UiGpu   *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale);
+// The most pixels a side this GPU makes an image or a window; UI_MAX_IMAGE_DIM before there is one.
+uint32_t ui_gpu_max_dim(const UiGpu *g);
+// Called once after the native backend chooses an alpha-capable window, before first present.
+void     ui_gpu_enable_transparency(UiGpu *g);
+// Sets the opaque background clear theme (false = dark, true = light), matching macOS content_bg.
+void     ui_gpu_set_theme(UiGpu *g, bool light);
 void     ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale);
+// The next frame builds a new swapchain, even at the same size.
+void     ui_gpu_retire_swapchain(UiGpu *g);
 // Every slice is copied inside the call; answers the encode and submit time in microseconds.
 uint64_t ui_gpu_render(
     UiGpu *g,

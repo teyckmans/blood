@@ -78,7 +78,7 @@ priv fn b7_order_query(desc: bool, nulls: NullPlacement, coll: Collation, key_co
 priv fn b7_check_sort(q: Query, input: [OutRow]) {
     let fast: Vec<OutRow> = b7_clone_rows(input)
     let ref_rows: Vec<OutRow> = b7_clone_rows(input)
-    sort_results(q, mut fast)
+    assert (try sort_results(q, mut fast)) is .Ok
     ref_rows.sort_by(|a: OutRow, b: OutRow| -> Ordering { order_cmp(q, a, b) })
     let a: Vec<i64> = b7_ids(fast.view_of())
     let b: Vec<i64> = b7_ids(ref_rows.view_of())
@@ -180,7 +180,7 @@ test "b7 budget: sparse join and duplicate IN keys fall back to generic lookups"
     let rel: Relation = Relation { cols: [], set_coll: [], in_coll: [], rows: [] }
     rel.rows.push(OutRow { vals: [OwnedVal.Int(5)], keys: [], ord: 0, bytes: 0 })
     for _ in 0..10u64 { rel.rows.push(OutRow { vals: [OwnedVal.Null], keys: [], ord: 0, bytes: 0 }) }
-    let k: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, numeric: true, matched: expr_id(0), can_strip: true }
+    let k: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, mode: .Number, matched: expr_id(0), can_strip: true }
     let retained: u64 = MAX_RETAINED - 150
     assert build_int_lookup_rows_with_key(k, rel, [], false, default_hash_key(), mut retained) is .None
     assert retained == MAX_RETAINED - 150
@@ -192,7 +192,7 @@ test "b7 budget: sparse join and duplicate IN keys fall back to generic lookups"
     for i in 0..40u64 { keys.push(if i % 2 == 0 { Val.Int(1) } else { Val.Int(65537) }) }
     let has_null: bool = false
     let budget: u64 = MAX_RETAINED - 1000
-    assert try_build_int_set(keys.view_of(), mut has_null, mut budget) is .None
+    assert try_build_int_set_with_key(keys.view_of(), default_hash_key(), mut has_null, mut budget) is .None
     assert budget == MAX_RETAINED - 1000
 }
 
@@ -329,7 +329,7 @@ priv fn b7_route(sql: str) -> str needs { std.sys.Fs } fails { Error } {
     let t: TableRef = TableRef { cols: table.cols.view_of(), without_rowid: table.without_rowid, rowid_alias: table.rowid_alias, root: table.root }
     let env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: default_hash_key() }
     q.sql = live_sql(p)
-    prepare_nested(mut p, mut q, s, mut env, 1)?
+    prepare_nested_mode(mut p, mut q, s, mut env, 1, false)?
     bind_query(mut q, t)?
     let rel: Relation = relation()
     let out: Output = Output.memory()
@@ -387,7 +387,7 @@ test "b7 results: flat int sort matches order_cmp on nulls, extremes, ties and f
         b7_row(104, OwnedVal.Int(5), 7),
         b7_row(105, OwnedVal.Int(1), 7),
     ]
-    sort_results(b7_order_query(false, .Native, .Binary, 1), mut dup_ord)
+    assert (try sort_results(b7_order_query(false, .Native, .Binary, 1), mut dup_ord)) is .Ok
     let dup_ids: Vec<i64> = b7_ids(dup_ord.view_of())
     assert dup_ids.len() == 5 && dup_ids[0] == 102 && dup_ids[1] == 105 && dup_ids[2] == 101 && dup_ids[3] == 103 && dup_ids[4] == 104
     // Multi-key fallback.
@@ -476,7 +476,7 @@ test "b7b order: an unbounded integer order owns each row once and matches the b
             assert b7_route(sql)? == "topk"
             assert b7_sql(sql)? == b7_sql(sql.replace("ORDER BY k", "ORDER BY k+0"))?
         }
-        // Singleton rowid ranges delegate to generic scan_point -> seek_cell for sibling/leaf validation (c134).
+        // Singleton rowid ranges delegate to generic scan_point -> seek_cell for sibling/leaf validation.
         let single_sql = "SELECT id, v, s, r FROM o WHERE id = 5 ORDER BY k"
         assert b7_route(single_sql)? == "generic"
         assert b7_sql(single_sql)? == b7_sql(single_sql.replace("ORDER BY k", "ORDER BY k+0"))?
@@ -593,21 +593,21 @@ test "b7b in: a dense integer set is an 8 KiB bitset that wraps exactly at the e
     for i in 0..1024u64 { dense.push(Val.Int((i * 64).to_i64())) }
     let has_null = false
     let retained = 0u64
-    let .Some(bits) = try_build_int_set(dense.view_of(), mut has_null, mut retained) else { fail Error.Corrupt }
+    let .Some(bits) = try_build_int_set_with_key(dense.view_of(), default_hash_key(), mut has_null, mut retained) else { fail Error.Corrupt }
     assert has_null && bits.bits.len() == 1024 && bits.len == 1025 && retained == 8192
     assert int_set_has(bits, 0) && int_set_has(bits, 65535) && !int_set_has(bits, 65536) && !int_set_has(bits, -1)
     dense.push(Val.Int(65536))
-    let .Some(hash) = try_build_int_set(dense.view_of(), mut has_null, mut retained) else { fail Error.Corrupt }
+    let .Some(hash) = try_build_int_set_with_key(dense.view_of(), default_hash_key(), mut has_null, mut retained) else { fail Error.Corrupt }
     assert hash.bits.len() == 0 && hash.len == 1026 && int_set_has(hash, 65536) && !int_set_has(hash, 65537)
     let top: Vec<Val> = [Val.Int(std.i64.MAX - 1), Val.Int(std.i64.MAX)]
-    let .Some(wrap) = try_build_int_set(top.view_of(), mut has_null, mut retained) else { fail Error.Corrupt }
+    let .Some(wrap) = try_build_int_set_with_key(top.view_of(), default_hash_key(), mut has_null, mut retained) else { fail Error.Corrupt }
     assert wrap.bits.len() == 1 && int_set_has(wrap, std.i64.MAX) && !int_set_has(wrap, std.i64.MIN) && !int_set_has(wrap, std.i64.MIN + 1)
     // A charge past the budget yields to the generic lookup instead of failing.
     let pair: Vec<Val> = [Val.Int(0), Val.Int(100)]
     let full = MAX_RETAINED - 8
-    assert try_build_int_set(pair.view_of(), mut has_null, mut full) is .None
+    assert try_build_int_set_with_key(pair.view_of(), default_hash_key(), mut has_null, mut full) is .None
     let room = 0u64
-    let .Some(small) = try_build_int_set(pair.view_of(), mut has_null, mut room) else { fail Error.Corrupt }
+    let .Some(small) = try_build_int_set_with_key(pair.view_of(), default_hash_key(), mut has_null, mut room) else { fail Error.Corrupt }
     assert small.bits.len() == 2 && room == 16
 }
 
@@ -814,8 +814,20 @@ test "b7 join: expression index, virtual generated column, indexed by, and text 
         let s: Schema = load_schema(mut p)?
         let empty_lay: IndexLayout = IndexLayout { arity: 0, keys: [] }
         let defs: Vec<CachedDef> = []
-        assert index_layout(s, DbIndex { name: "ix_low", table: "ei_r", root: 99, unique: false, layout: empty_lay.clone(), sql: "CREATE INDEX ix_low ON ei_r(lower(c))" }, 4, mut defs).keys.len() == 0
-        assert index_layout(s, DbIndex { name: "ix_add", table: "ei_r", root: 99, unique: false, layout: empty_lay, sql: "CREATE INDEX ix_add ON ei_r(a + 1)" }, 4, mut defs).keys.len() == 0
+        let ix_low = DbIndex {
+            name: "ix_low", table: "ei_r", root: 99, unique: false,
+            layout: empty_lay.clone(), sql: "CREATE INDEX ix_low ON ei_r(lower(c))",
+        }
+        let ix_add = DbIndex {
+            name: "ix_add", table: "ei_r", root: 99, unique: false,
+            layout: empty_lay, sql: "CREATE INDEX ix_add ON ei_r(a + 1)",
+        }
+        let lay_low = index_layout(s, ix_low, 4, mut defs).0
+        let lay_add = index_layout(s, ix_add, 4, mut defs).0
+        assert lay_low.arity == 1
+        assert lay_low.keys.len() == 0
+        assert lay_add.arity == 1
+        assert lay_add.keys.len() == 0
         let expr_s: Schema = s.clone()
         for i in 0..expr_s.indexes.len() {
             if name_eq(expr_s.indexes[i].name, "ix_c") || name_eq(expr_s.indexes[i].name, "ix_a") {
@@ -824,8 +836,10 @@ test "b7 join: expression index, virtual generated column, indexed by, and text 
             }
         }
         let .Some(ei_ti) = expr_s.table_index("ei_r") else { fail Error.Corrupt }
-        assert classify_join_probe(expr_s, expr_s.tables[ei_ti], .Auto, JoinKey { left: 0, right: 2, coll: .Binary, numeric: true, matched: expr_id(0), can_strip: true }) is .None
-        assert classify_join_probe(expr_s, expr_s.tables[ei_ti], .Auto, JoinKey { left: 0, right: 3, coll: .Binary, numeric: false, matched: expr_id(0), can_strip: true }) is .None
+        let ei_k1: Vec<JoinKey> = [JoinKey { left: 0, right: 2, coll: .Binary, mode: .Number, matched: expr_id(0), can_strip: true }]
+        let ei_k2: Vec<JoinKey> = [JoinKey { left: 0, right: 3, coll: .Binary, mode: .Direct, matched: expr_id(0), can_strip: true }]
+        assert find_best_join_probe(expr_s, expr_s.tables[ei_ti], .Auto, ei_k1.view_of()) is .None
+        assert find_best_join_probe(expr_s, expr_s.tables[ei_ti], .Auto, ei_k2.view_of()) is .None
         assert b7_schema_sql("/db", expr_s, "SELECT ei_l.id, ei_r.id FROM ei_l JOIN ei_r ON ei_l.c = ei_r.c ORDER BY ei_l.id, ei_r.id")? == "1\t1\n2\t3\n"
         assert b7_schema_sql("/db", expr_s, "SELECT ei_l.id, ei_r.id FROM ei_l JOIN ei_r ON ei_l.a = ei_r.a WHERE ei_r.a BETWEEN 10 AND 30 ORDER BY ei_l.id, ei_r.id")? == "1\t1\n1\t4\n2\t2\n3\t3\n"
 
@@ -955,7 +969,7 @@ priv fn b7_inner_plan_probe(mut p: Pager, s: Schema, sql: str) -> (Option<u64>, 
     let env: Scope = Scope { tables: [], retained: 0, statements: 0, params: [], hash_key: default_hash_key() }
     let cols: Vec<ColSpec> = []
     let ids: Vec<u64> = []
-    prepare_sources(mut p, mut q, s, mut env, 0, false, mut cols, mut ids)?
+    prepare_sources(mut p, mut q, s, mut env, 0, false, .Absent, mut cols, mut ids)?
     let t: TableRef = TableRef { cols: cols.view_of(), rowid_alias: .None, root: 0 }
     bind_query(mut q, t)?
     let n: u64 = ids.len()
@@ -992,7 +1006,7 @@ priv fn b7_inner_plan_probe(mut p: Pager, s: Schema, sql: str) -> (Option<u64>, 
         }
     }
     let ests: Vec<SourceEstimate> = Vec.with_capacity(n)
-    collect_estimates(mut p, q, s, env, ids.view_of(), starts.view_of(), widths.view_of(), conjuncts.view_of(), .All, mut ests)?
+    collect_estimates_in(mut p, q, TableRef { cols: [], rowid_alias: .None, root: 0 }, s, env, ids.view_of(), starts.view_of(), widths.view_of(), conjuncts.view_of(), .All, mut ests)?
     let first: Option<u64> = choose_first_inner(q, t, s, env, ids.view_of(), starts.view_of(), ests.view_of(), conjuncts.view_of())
     let retained: u64 = env.retained
     let tuple: Tuple = Tuple { values: Vec.filled(total_cols, Val.Null), bytes: std.bytes.Bytes.new(), key: std.bytes.Bytes.new(), sql: q.sql }
@@ -1257,7 +1271,7 @@ test "IntLookup, IntSet, and Scope plumb and hash with distinct SipKeys" {
     assert std.u64.popcount(seen_a) >= 16u64
     assert std.u64.popcount(seen_b) >= 16u64
     assert differ >= 32u64
-    let jk: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, numeric: true, matched: expr_id(0), can_strip: true }
+    let jk: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, mode: .Number, matched: expr_id(0), can_strip: true }
     let ret_a: u64 = 0u64
     let ret_b: u64 = 0u64
     let .Some(la) = build_int_lookup_rows_with_key(jk, rel, [], false, key_a, mut ret_a) else { fail Error.Corrupt }
@@ -1333,7 +1347,7 @@ test "IntLookup, IntSet, and Scope plumb and hash with distinct SipKeys" {
 priv fn b7_lookup_run_idx(lookup: Lookup, k: JoinKey, v: OwnedVal) -> Option<u64> {
     let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
     let data: [u8] = match v { .Text(s) => s.view_of(), .Blob(b) => b.view_of(), _ => b"" }
-    join_bytes(k, owned_ref(v, 0, .Row), Buf { row: data, lits: b"", agg: b"" }, mut bytes)
+    set_key(owned_ref(v, 0, .Row), k.mode, k.coll, Buf { row: data, lits: b"", agg: b"" }, mut bytes)
     let .Some(slot) = (try lookup.positions.index_of_slice(bytes.view_of())).ok() else { return .None }
     .Some(lookup.positions.values_view()[slot])
 }
@@ -1360,7 +1374,7 @@ test "Lookup.positions keys TEXT and BLOB rows identically across distinct SipKe
     rel.rows.push(OutRow { vals: [OwnedVal.Text(own_bytes(b"delta"))], keys: [], ord: 8, bytes: 0 })
     rel.rows.push(OutRow { vals: [OwnedVal.Text(own_bytes(b"epsilon"))], keys: [], ord: 9, bytes: 0 })
     rel.rows.push(OutRow { vals: [OwnedVal.Blob(own_bytes(b"\x00\xff\x01"))], keys: [], ord: 10, bytes: 0 })
-    let jk: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, numeric: false, matched: expr_id(0), can_strip: true }
+    let jk: JoinKey = JoinKey { left: 0, right: 0, coll: .Binary, mode: .Direct, matched: expr_id(0), can_strip: true }
     let ret_a: u64 = 0u64
     let ret_b: u64 = 0u64
     let la: Lookup = build_lookup_with_key(jk, rel, key_a, mut ret_a)?

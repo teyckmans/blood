@@ -169,11 +169,16 @@ priv fn json_push_event(mut out: std.bytes.Bytes, e: Event) {
     out.push_byte(125u8)
 }
 
+priv fn json_push_trace_id(mut out: std.bytes.Bytes, id: std.log.TraceId) {
+    out.push_hex(id.hi(), 16u64, .Lower)
+    out.push_hex(id.lo(), 16u64, .Lower)
+}
+
 priv fn json_push_link(mut out: std.bytes.Bytes, l: Link) {
     out.push_str("{\"traceId\":\"")
-    l.context.trace_id.push_hex(mut out)
+    json_push_trace_id(mut out, l.context.span.trace_id)
     out.push_str("\",\"spanId\":\"")
-    l.context.span_id.push_hex(mut out)
+    out.push_hex(l.context.span.span_id.as_u64(), 16u64, .Lower)
     out.push_byte(34u8)
     if !l.context.trace_state.is_empty() {
         out.push_str(",\"traceState\":")
@@ -197,17 +202,17 @@ priv fn json_push_link(mut out: std.bytes.Bytes, l: Link) {
 
 priv fn json_push_span(mut out: std.bytes.Bytes, s: SpanData) {
     out.push_str("{\"traceId\":\"")
-    s.context.trace_id.push_hex(mut out)
+    json_push_trace_id(mut out, s.context.span.trace_id)
     out.push_str("\",\"spanId\":\"")
-    s.context.span_id.push_hex(mut out)
+    out.push_hex(s.context.span.span_id.as_u64(), 16u64, .Lower)
     out.push_byte(34u8)
     if !s.context.trace_state.is_empty() {
         out.push_str(",\"traceState\":")
         json_push_tracestate(mut out, s.context.trace_state)
     }
-    if s.parent_span_id.is_valid() {
+    if s.parent_span_id is .Some(pid) {
         out.push_str(",\"parentSpanId\":\"")
-        s.parent_span_id.push_hex(mut out)
+        out.push_hex(pid.as_u64(), 16u64, .Lower)
         out.push_byte(34u8)
     }
     let flags: u32 = s.otlp_flags()
@@ -396,75 +401,40 @@ pub fn encode_spans_json_into(resource: Resource, spans: [SpanData], mut out: st
         } else {
             let n_spans: u64 = spans.len()
             let used_stack: bool = false
-            if n_spans <= 512u64 {
+            if n_spans <= SCOPE_GROUP_STACK_SPANS {
                 let group_rep_s: [u64; 32] = [0u64; 32]
                 let span_group_s: [u16; 512] = [0u16; 512]
-                let n_groups: u64 = 0u64
-                let overflow_groups: bool = for i in 0..n_spans {
-                    let found_g: u64 = for g in 0..n_groups {
-                        if scopes_match(spans[group_rep_s[g]].scope, spans[i].scope) {
-                            break g
-                        }
-                    } else {
-                        n_groups
-                    }
-                    if found_g == n_groups {
-                        if n_groups >= 32u64 {
-                            break true
-                        }
-                        group_rep_s[n_groups] = i
-                        n_groups += 1u64
-                    }
-                    span_group_s[i] = found_g.to_u16()
-                } else {
-                    false
-                }
-                if !overflow_groups {
-                    used_stack = true
-                    for g in 0..n_groups {
-                        if g > 0u64 { out.push_byte(44u8) }
-                        let sc: Scope = spans[group_rep_s[g]].scope
-                        out.push_str("{\"scope\":")
-                        json_push_scope(mut out, sc)
-                        out.push_str(",\"spans\":[")
-                        let g16: u16 = g.to_u16()
-                        let wrote_span: bool = false
-                        for i in 0..n_spans {
-                            if span_group_s[i] == g16 {
-                                if wrote_span { out.push_byte(44u8) }
-                                json_push_span(mut out, spans[i])
-                                wrote_span = true
+                match group_span_scopes_stack(spans, mut group_rep_s, mut span_group_s) {
+                    .Some(n_groups) => {
+                        used_stack = true
+                        for g in 0..n_groups {
+                            if g > 0u64 { out.push_byte(44u8) }
+                            let sc: Scope = spans[group_rep_s[g]].scope
+                            out.push_str("{\"scope\":")
+                            json_push_scope(mut out, sc)
+                            out.push_str(",\"spans\":[")
+                            let g16: u16 = g.to_u16()
+                            let wrote_span: bool = false
+                            for i in 0..n_spans {
+                                if span_group_s[i] == g16 {
+                                    if wrote_span { out.push_byte(44u8) }
+                                    json_push_span(mut out, spans[i])
+                                    wrote_span = true
+                                }
                             }
+                            out.push_byte(93u8)
+                            if sc.schema_url.len() > 0u64 {
+                                out.push_str(",\"schemaUrl\":")
+                                std.json.push_str(mut out, sc.schema_url)
+                            }
+                            out.push_byte(125u8)
                         }
-                        out.push_byte(93u8)
-                        if sc.schema_url.len() > 0u64 {
-                            out.push_str(",\"schemaUrl\":")
-                            std.json.push_str(mut out, sc.schema_url)
-                        }
-                        out.push_byte(125u8)
-                    }
+                    },
+                    .None => (),
                 }
             }
             if !used_stack {
-                let group_rep: Vec<u64> = []
-                let group_indices: Vec<Vec<u64>> = []
-                for i in 0..n_spans {
-                    let found: Option<u64> = .None
-                    for g in 0..group_rep.len() {
-                        if scopes_match(spans[group_rep[g]].scope, spans[i].scope) {
-                            found = .Some(g)
-                            break
-                        }
-                    }
-                    match found {
-                        .Some(g) => group_indices[g].push(i),
-                        .None => {
-                            group_rep.push(i)
-                            let idxs: Vec<u64> = [i]
-                            group_indices.push(move idxs)
-                        },
-                    }
-                }
+                let (group_rep, group_indices) = group_span_scopes_heap(spans)
                 for g in 0..group_rep.len() {
                     if g > 0u64 { out.push_byte(44u8) }
                     let sc: Scope = spans[group_rep[g]].scope

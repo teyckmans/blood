@@ -73,8 +73,8 @@ pub struct MvsReq { name: str, version: str, caps: Vec<Cap> = [], hash: str = ""
 /// The one version a name resolves to, with everything every edge asked of it.
 pub struct MvsPick { name: str, version: str, caps: Vec<Cap> = [], hash: str = "", rev: str = "", ref: str = "", commit: str = "", path: str = "" }
 
-/// One file in a package tree: its checkout-relative path, whether it is executable, and its bytes.
-pub struct TreeEntry { rel_path: str, exec_bit: bool = false, bytes: Vec<u8> = [] }
+/// One file in a package tree: its checkout-relative POSIX path and its bytes.
+pub struct TreeEntry { rel_path: str, bytes: Vec<u8> = [] }
 
 /// Whether `s` holds exactly `count` lower-case ASCII hex digits starting at byte `start`.
 fn lock_lower_hex(s: str, start: u64, count: u64) -> bool {
@@ -303,11 +303,11 @@ fn lock_uint_at(at: blood.TextSpan, field: str, text: str, whole: str) -> u64 fa
 
 /// Parsed SemVer 2.0 core version plus optional dot-separated pre-release identifiers (empty for a
 /// normal release). Build metadata (`+...`) is rejected.
-priv struct LockSemver {
-    major: u64
-    minor: u64
-    patch: u64
-    pre: Vec<str> = []
+pub struct LockSemver {
+    priv major: u64
+    priv minor: u64
+    priv patch: u64
+    priv pre: Vec<str> = []
 }
 
 /// Whether non-empty `s` consists solely of ASCII decimal digits.
@@ -335,7 +335,7 @@ fn lock_pre_ident_ok(ident: str) -> bool {
 }
 
 /// `text` as `major.minor.patch` with an optional `-pre.ident` SemVer 2.0 suffix.
-priv fn lock_semver(text: str) -> LockSemver fails { ManifestError } {
+pub fn lock_semver(text: str) -> LockSemver fails { ManifestError } {
     let dash: Option<u64> = for i in 0..text.len() {
         if text.byte(i) == '-' { break .Some(i) }
     } else { .None }
@@ -362,7 +362,7 @@ priv fn lock_semver(text: str) -> LockSemver fails { ManifestError } {
 }
 
 /// Whether `a` has strictly higher SemVer 2.0 precedence than `b`.
-priv fn lock_later(a: LockSemver, b: LockSemver) -> bool {
+pub fn lock_later(a: LockSemver, b: LockSemver) -> bool {
     if a.major != b.major { return a.major > b.major }
     if a.minor != b.minor { return a.minor > b.minor }
     if a.patch != b.patch { return a.patch > b.patch }
@@ -624,7 +624,7 @@ pub fn PkgTreeHasher.new() -> PkgTreeHasher {
     }
 }
 
-pub fn PkgTreeHasher.begin_entry(mut h: PkgTreeHasher, rel_path: str, exec_bit: bool, byte_len: u64) fails { ManifestError } {
+pub fn PkgTreeHasher.begin_entry(mut h: PkgTreeHasher, rel_path: str, byte_len: u64) fails { ManifestError } {
     if !lock_tree_path_ok(rel_path) {
         fail ManifestError.UnsafeLink { at: lock_no_span(), field: "rel_path", text: rel_path.clone() }
     }
@@ -636,7 +636,9 @@ pub fn PkgTreeHasher.begin_entry(mut h: PkgTreeHasher, rel_path: str, exec_bit: 
     h.hdr.clear()
     h.hdr.push_u64_le(rel_path.len())
     h.hdr.push_str(rel_path)
-    h.hdr.push_byte(if exec_bit { 1u8 } else { 0u8 })
+    // Regular-file entry tag (0u8): POSIX permission and execute bits are excluded so Windows and
+    // POSIX filesystems produce identical package tree digests.
+    h.hdr.push_byte(0u8)
     h.hdr.push_u64_le(byte_len)
     h.hasher.update(h.hdr.view_of())
 }
@@ -694,14 +696,14 @@ pub fn lock_grant_hint(
     let via_items: Vec<str> = ["\"${seg}\"" for seg in chain]
     let fields: Vec<str> = ["via: [${std.text.join(via_items, ", ")}]"]
     if caps.len() != 0 {
-        let cap_items: Vec<str> = [".${pkg_cap_word(c)}" for c in caps]
+        let cap_items: Vec<str> = [".${pkg_cap_word(c)}" for c in lock_caps_merge(caps, [])]
         fields.push("caps: [${std.text.join(cap_items, ", ")}]")
     }
     if allow_ffi {
         fields.push("allow_ffi: true")
     }
     if allow_callbacks.len() != 0 {
-        let cb_items: Vec<str> = ["\"${cb}\"" for cb in allow_callbacks]
+        let cb_items: Vec<str> = ["\"${cb}\"" for cb in lock_names_sorted(allow_callbacks)]
         fields.push("allow_callbacks: [${std.text.join(cb_items, ", ")}]")
     }
     "Grant { ${std.text.join(fields, ", ")} }"
@@ -767,6 +769,12 @@ priv fn lock_missing_grant_what(pkg: PackageManifest, lock: PackageLock, d: Lock
     "transitive dep '${d.name}'${via_part} requires ${requirement} unless a root Grant approves this tree (${d.hash}); add to grants: ${hint}"
 }
 
+priv fn direct_grant_refusal(g: Grant) -> str {
+    let target = g.via[g.via.len() - 1]
+    let snippet = lock_grant_hint(target, g.caps, g.allow_ffi, g.allow_callbacks, g.via)
+    "a direct dependency's authority stays on its Dep edge, not a grant; remove ${snippet} from grants"
+}
+
 /// The gate a lock passes before any of it is believed: every locked dep is one `package.blood`
 /// declared, a zero-authority transitive entry, or a transitive entry a root `Grant` approves by
 /// name; its caps and `allow_ffi` add up to no more than that edge or grant gave, and
@@ -781,7 +789,7 @@ pub fn validate_locked_deps(pkg: PackageManifest, lock: PackageLock) -> () fails
         let starts: bool = for e in pkg.deps { if e.name == g.via[0] { break true } } else { false }
         if !starts { fail ManifestError.LockRefused { dep: target.clone(), what: "the grant's via must start at a root Dep, not ${g.via[0]}" } }
         let direct: bool = for e in pkg.deps { if e.name == target { break true } } else { false }
-        if direct { fail ManifestError.LockRefused { dep: target.clone(), what: "a direct dependency's authority stays on its Dep edge, not a grant" } }
+        if direct { fail ManifestError.LockRefused { dep: target.clone(), what: direct_grant_refusal(g) } }
     }
     for d in lock.deps {
         let declared: bool = for e in pkg.deps { if e.name == d.name { break true } } else { false }
@@ -790,15 +798,21 @@ pub fn validate_locked_deps(pkg: PackageManifest, lock: PackageLock) -> () fails
                 let cbs: Vec<str> = if d.allow_ffi { d.allow_callbacks.clone() } else { [] }
                 fail ManifestError.LockRefused { dep: d.name.clone(), what: lock_missing_grant_what(pkg, lock, d, "caps: [] and allow_ffi: false", cbs) }
             }
-            for c in d.caps {
-                if !g.caps.contains(c) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "capability ${pkg_cap_word(c)} beyond its root Grant" } }
+            let missing_grant_raw: Vec<Cap> = [c for c in d.caps if !g.caps.contains(c)]
+            if missing_grant_raw.len() != 0 {
+                let missing_grant = lock_caps_merge(missing_grant_raw, [])
+                let words = std.text.join([pkg_cap_word(c) for c in missing_grant], ", ")
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "${pkg_cap_noun(missing_grant.len())} ${words} beyond its root Grant" }
             }
             if d.allow_ffi && !g.allow_ffi { fail ManifestError.LockRefused { dep: d.name.clone(), what: "allow_ffi beyond its root Grant" } }
         }
         for granted in pkg.deps {
             if granted.name != d.name { continue }
-            for c in d.caps {
-                if !granted.caps.contains(c) { fail ManifestError.LockRefused { dep: d.name.clone(), what: "capability ${pkg_cap_word(c)}" } }
+            let missing_edge_raw: Vec<Cap> = [c for c in d.caps if !granted.caps.contains(c)]
+            if missing_edge_raw.len() != 0 {
+                let missing_edge = lock_caps_merge(missing_edge_raw, [])
+                let words = std.text.join([pkg_cap_word(c) for c in missing_edge], ", ")
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "${pkg_cap_noun(missing_edge.len())} ${words}" }
             }
             if d.allow_ffi && !granted.allow_ffi { fail ManifestError.LockRefused { dep: d.name.clone(), what: "allow_ffi" } }
             match granted.source {
