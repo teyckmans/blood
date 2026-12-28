@@ -1,6 +1,6 @@
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    ca-certificates git curl gnupg build-essential libcurl4-openssl-dev libsqlite3-dev python3 \
+    ca-certificates git curl gnupg build-essential libcurl4-openssl-dev libsqlite3-dev libssl-dev openssl python3 \
     && curl --proto '=https' -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /tmp/key \
     && test "$(gpg --show-keys --with-colons /tmp/key | awk -F: '/^fpr:/ {print $10; exit}')" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421 \
     && gpg --dearmor -o /usr/share/keyrings/apt-llvm.gpg /tmp/key \

@@ -8,9 +8,13 @@ on:
         description: Build the original 0.0.20 fork before the first upstream merge
         type: boolean
         default: false
+      resume:
+        description: Reuse Linux from a previous run and a verified Mac kit staged on the matching draft
+        type: string
+        default: ''
 permissions:
   contents: read
-concurrency: blood-toolchain-${{ inputs.bootstrap && 'bootstrap' || 'stable' }}
+concurrency: blood-toolchain-${{ inputs.resume || 'standard' }}-${{ inputs.bootstrap && 'bootstrap' || 'stable' }}
 env:
   FORK: teyckmans/blood
   BRANCH: tessera-native-coverage
@@ -66,7 +70,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
   build:
     needs: select
-    if: needs.select.outputs.version != ''
+    if: needs.select.outputs.version != '' && !inputs.resume
     strategy:
       fail-fast: false
       matrix:
@@ -113,8 +117,40 @@ jobs:
           name: ${{ matrix.platform }}
           path: ${{ matrix.platform }}.tar.gz
           retention-days: 3
+  recover:
+    if: inputs.resume && needs.select.outputs.version != ''
+    needs: select
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check release provenance and recover the two native kits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRIOR: ${{ inputs.resume }}
+          SHA: ${{ needs.select.outputs.sha }}
+          VERSION: ${{ needs.select.outputs.version }}
+        run: |
+          [[ "$PRIOR" =~ ^[0-9]+$ ]]
+          gh api "repos/$FORK/actions/runs/$PRIOR" | jq -e '.head_branch=="dev" and .path==".github/workflows/toolchain.yml" and (.event=="schedule" or .event=="workflow_dispatch")'
+          gh release view "native-$VERSION" -R "$FORK" --json isDraft,targetCommitish | jq -e --arg sha "$SHA" '.isDraft and .targetCommitish==$sha'
+          gh run download "$PRIOR" -R "$FORK" -n linux-x86_64
+          gh release download "native-$VERSION" -R "$FORK" -p macos-arm64.tar.gz
+          sha256sum -- *.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: linux-x86_64
+          path: linux-x86_64.tar.gz
+          retention-days: 3
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macos-arm64
+          path: macos-arm64.tar.gz
+          retention-days: 3
   image:
-    needs: [select, build]
+    needs: [select, build, recover]
+    if: "!cancelled() && (needs.build.result == 'success' || needs.recover.result == 'success')"
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     permissions:
@@ -136,6 +172,7 @@ jobs:
           tar -xzf linux-x86_64.tar.gz -C kit
           image="ghcr.io/$FORK:native-$VERSION"
           docker build --label "org.opencontainers.image.source=https://github.com/$FORK" --label "org.opencontainers.image.revision=$SHA" -f .github/toolchain/Dockerfile -t "$image" kit
+          docker run --rm "$image" blood --version | grep -F "${VERSION#v}"
           docker run --rm "$image" blood test --help 2>&1 | grep -- '--mutate'
           docker save "$image" | gzip -1 > linux-amd64.docker.tar.gz
       - name: Push to Container Registry
@@ -154,6 +191,7 @@ jobs:
           retention-days: 3
   publish:
     needs: [select, image]
+    if: "!cancelled() && needs.image.result == 'success'"
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -165,6 +203,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.select.outputs.version }}
           SHA: ${{ needs.select.outputs.sha }}
+          RESUME: ${{ inputs.resume }}
         run: |
           sha256sum -- *.tar.gz image.txt > SHA256SUMS
-          gh release create "native-$VERSION" -R "$FORK" --target "$SHA" --title "Blood $VERSION with native coverage and mutation testing" --notes "Built from $SHA. Load linux-amd64.docker.tar.gz with docker load or pull $(cat image.txt). Native kits include the compiler, sealed standard library and licenses." ./*.tar.gz SHA256SUMS image.txt
+          title="Blood $VERSION with native coverage and mutation testing"
+          notes="Built from $SHA. Load linux-amd64.docker.tar.gz with docker load or pull $(cat image.txt). Native kits include the compiler, sealed standard library and licenses."
+          if [[ -n "$RESUME" ]]; then
+            gh release upload "native-$VERSION" -R "$FORK" linux-*.tar.gz SHA256SUMS image.txt --clobber
+            gh release edit "native-$VERSION" -R "$FORK" --title "$title" --notes "$notes" --draft=false
+          else
+            gh release create "native-$VERSION" -R "$FORK" --target "$SHA" --title "$title" --notes "$notes" ./*.tar.gz SHA256SUMS image.txt
+          fi
