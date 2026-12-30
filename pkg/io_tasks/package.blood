@@ -1,0 +1,5 @@
+/// Explicit nonblocking I/O task scheduling over std.sys.Poll and TimerHeap.
+Package {
+    name: "io_tasks"
+    caps: [.Clock, .Net]
+}

@@ -1,0 +1,169 @@
+/// One outstanding RESP2 GET on an authenticated nonblocking TCP connection.
+/// A caller owns polling, deadlines and a bounded collection of GetStreams.
+namespace redis
+
+priv const GET_STREAM_MAX_KEY: u64 = 1024
+priv const GET_STREAM_MAX_REPLY: u64 = 4096
+
+/// Readiness wanted by a pending GET. Idle sockets need no poll registration.
+@derive(Copy, Eq, Show)
+pub enum GetInterest { Idle, Readable, Writable, Closed }
+
+/// A completed GET is paired with the caller's ticket.
+pub struct GetCompletion { pub ticket: u64, pub result: Result<Option<str>, Error> }
+
+/// A linear, authenticated RESP2 connection with at most one outstanding GET.
+/// After a wire error or cancellation, close and replace it before issuing more work.
+pub linear struct GetStream {
+    priv fd: std.os.Fd,
+    priv tx: std.bytes.Bytes,
+    priv sent: u64,
+    priv rx: std.bytes.Bytes,
+    priv ticket: u64,
+    priv deadline_ns: u64,
+    priv closed: bool,
+}
+
+/// Connects and authenticates synchronously, then transfers to a nonblocking GET stream.
+pub fn GetStream.connect(config: Config) -> GetStream
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { Error }
+{
+    if !(config.tls is .Disable) || !(config.protocol is .Resp2) {
+        fail Error.Unsupported("GET stream requires plain RESP2")
+    }
+    let client = Client.connect(config)?
+    GetStream.from_client(move client)?
+}
+
+/// Takes an idle authenticated plain RESP2 client, preserving its socket identity.
+pub fn GetStream.from_client(move client: Client) -> GetStream
+    needs { std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let fd = client.into_plain_fd()?
+    let set = try std.sys.Net.set_nonblocking(fd, true)
+    if set is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Io("nonblocking Redis socket unavailable")
+    }
+    GetStream { fd, tx: std.bytes.Bytes.new(), sent: 0, rx: std.bytes.Bytes.new(),
+        ticket: 0, deadline_ns: 0, closed: false }
+}
+
+/// Borrow the socket only while it is open. The caller registers it with a poller.
+pub fn GetStream.fd(s: GetStream) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
+/// Whether polling should watch read or write readiness for this socket.
+pub fn GetStream.interest(s: GetStream) -> GetInterest {
+    if s.closed { return .Closed }
+    if s.ticket == 0 { return .Idle }
+    if s.sent < s.tx.len() { .Writable } else { .Readable }
+}
+
+/// Begins a GET. Tickets must be nonzero. A busy socket never accepts another request.
+pub fn GetStream.start(mut s: GetStream, ticket: u64, key: str, deadline_ns: u64)
+    fails { Error }
+{
+    if s.closed { fail Error.Closed }
+    if s.ticket != 0 { fail Error.Config("GET stream busy") }
+    if ticket == 0 || key.is_empty() || key.len() > GET_STREAM_MAX_KEY || deadline_ns == 0 {
+        fail Error.Config("invalid GET submission")
+    }
+    s.tx.clear()
+    let key_bytes: [u8] = key
+    encode_cmd2(mut s.tx, "GET", key_bytes)
+    s.sent = 0
+    s.rx.clear()
+    s.ticket = ticket
+    s.deadline_ns = deadline_ns
+}
+
+/// Moves a pending write forward after poll reports readiness. Never retries an
+/// ambiguous completed write. Returns false when the descriptor remains busy.
+pub fn GetStream.on_writable(mut s: GetStream) -> bool needs { std.sys.Net } fails { Error } {
+    if s.closed { fail Error.Closed }
+    if s.ticket == 0 || s.sent == s.tx.len() { fail Error.Config("GET stream not writing") }
+    let result = try std.sys.Net.send_from(s.fd, s.tx, s.sent)
+    match move result {
+        .Ok(n) => {
+            if n == 0 { s.closed = true; fail Error.Io("Redis GET write closed") }
+            s.sent += n
+            s.sent == s.tx.len()
+        },
+        .Err(err) => {
+            if is_would_block(err) || err.is_interrupted() { return false }
+            s.closed = true
+            fail Error.Io("Redis GET write failed")
+        },
+    }
+}
+
+/// Reads at most one bounded RESP frame. A fragmented reply returns `.None`.
+/// Any extra frame or protocol failure closes the connection to avoid desync.
+pub fn GetStream.on_readable(mut s: GetStream) -> Option<GetCompletion>
+    needs { std.sys.Net } {
+    if s.closed || s.ticket == 0 || s.sent != s.tx.len() { return .None }
+    if s.rx.len() >= GET_STREAM_MAX_REPLY {
+        return .Some(s.abort(Error.BufferLimit("Redis GET reply too large")))
+    }
+    let result = try std.sys.Net.recv_upto(s.fd, mut s.rx, GET_STREAM_MAX_REPLY-s.rx.len())
+    let n = match move result {
+        .Ok(v) => v,
+        .Err(err) => {
+            if is_would_block(err) || err.is_interrupted() { return .None }
+            return .Some(s.abort(Error.Io("Redis GET read failed")))
+        },
+    }
+    if n == 0 { return .Some(s.abort(Error.Io("Redis GET peer closed"))) }
+    let decoded = try decode_one_with(s.rx.view_of(), Limits {
+        max_bulk_len: GET_STREAM_MAX_REPLY, max_frame_bytes: GET_STREAM_MAX_REPLY })
+    let (value, used) = match move decoded {
+        .Ok(.Some(pair)) => pair,
+        .Ok(.None) => {
+            if s.rx.len() == GET_STREAM_MAX_REPLY {
+                return .Some(s.abort(Error.BufferLimit("Redis GET reply too large")))
+            }
+            return .None
+        },
+        .Err(err) => return .Some(s.abort(err)),
+    }
+    if used != s.rx.len() { return .Some(s.abort(Error.Protocol(.InvalidLength))) }
+    let reply = try value.into_opt_str()
+    let outcome: Result<Option<str>, Error> = match move reply {
+        .Ok(v) => .Ok(v),
+        .Err(err) => {
+            s.closed = true
+            .Err(err)
+        },
+    }
+    let ticket = s.ticket
+    s.ticket = 0
+    s.deadline_ns = 0
+    s.tx.clear()
+    s.rx.clear()
+    .Some(GetCompletion { ticket, result: outcome })
+}
+
+/// Discards a pending or ambiguous reply. The socket must be replaced.
+pub fn GetStream.abort(mut s: GetStream, move error: Error) -> GetCompletion {
+    let ticket = s.ticket
+    s.ticket = 0
+    s.closed = true
+    GetCompletion { ticket, result: .Err(error) }
+}
+
+/// Finishes an expired request and closes its socket. The caller checks this
+/// after a deadline event, including while the write is still partial.
+pub fn GetStream.timeout(mut s: GetStream, now_ns: u64) -> Option<GetCompletion> {
+    if s.ticket == 0 || now_ns < s.deadline_ns { return .None }
+    .Some(s.abort(Error.Timeout("Redis GET timed out")))
+}
+
+/// The request ticket, or zero when idle.
+pub fn GetStream.ticket(s: GetStream) -> u64 { s.ticket }
+
+/// Closes this stream, including after cancellation or an error.
+pub fn GetStream.close(move s: GetStream) needs { std.sys.Net } {
+    let GetStream { fd, tx: _, sent: _, rx: _, ticket: _, deadline_ns: _, closed: _ } = move s
+    std.sys.Net.close_quiet(move fd)
+}

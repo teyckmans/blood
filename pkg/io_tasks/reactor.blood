@@ -1,0 +1,147 @@
+/// One-thread readiness and deadline scheduler for caller-owned sockets.
+/// A ticket represents one suspension. A delivered event ends that suspension and
+/// frees its slot, so a caller continues by registering the next interest. No OS
+/// thread is held per pending ticket. This is explicit state-machine scheduling,
+/// not transparent native fiber suspension.
+namespace io_tasks
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Ticket {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+@derive(Copy)
+pub enum Kind { Ready, TimedOut }
+
+@derive(Copy)
+pub struct Event {
+    pub ticket: Ticket,
+    pub kind: Kind,
+    pub readable: bool,
+    pub writable: bool,
+    pub hangup: bool,
+    pub failed: bool,
+}
+
+@derive(Copy)
+priv struct Slot {
+    fd: i32,
+    generation: u32,
+    active: bool,
+}
+
+/// One caller owns this poller and every socket it watches. Cancel a ticket before
+/// closing or reusing its descriptor. No descriptor is closed by the scheduler.
+pub struct Reactor {
+    priv poll: std.sys.Poller,
+    priv timers: std.sys.TimerHeap,
+    priv slots: Vec<Slot>,
+    priv free: Vec<u32>,
+    priv events: Vec<std.sys.PollEvent>,
+    priv limit: u64,
+    priv pending: u64,
+}
+
+priv fn raw(t: Ticket) -> u64 { (t.generation.to_u64() << 32) | t.slot.to_u64() }
+priv fn from_raw(value: u64) -> Ticket {
+    Ticket { slot: (value & 0xffff_ffffu64).to_u32(), generation: (value >> 32).to_u32() }
+}
+priv fn next_generation(value: u32) -> u32 {
+    let next = if value == 0xffff_fffd { 1u32 } else { value + 1u32 }
+    next
+}
+
+/// Bounded by `limit` pending watches. At most one watch per socket descriptor.
+pub fn Reactor.open(limit: u64) -> Reactor needs { std.sys.Poll } fails { std.sys.IoError } {
+    Reactor { poll: std.sys.Poll.open()?, timers: std.sys.TimerHeap.new(), slots: [], free: [],
+        events: Vec.with_capacity(std.sys.POLL_BATCH), limit, pending: 0 }
+}
+
+pub fn Reactor.pending(r: Reactor) -> u64 { r.pending }
+pub fn Reactor.capacity(r: Reactor) -> u64 { r.limit }
+
+/// One cross-thread waker for new submissions. The caller owns and releases it.
+/// Waking ends poll_once promptly, so the owner can drain its submission queue.
+pub fn Reactor.waker(mut r: Reactor) -> std.sys.Waker fails { std.sys.IoError } {
+    r.poll.waker(std.sys.WAKE_TOKEN)?
+}
+
+priv fn allocate(mut r: Reactor, fd: i32) -> Option<Ticket> {
+    if r.pending >= r.limit || r.slots.len() >= 0xffff_fffdu64 && r.free.len() == 0 { return .None }
+    let slot = if r.free.try_pop() is .Some(index) { index }
+        else { r.slots.push(Slot { fd: -1, generation: 0, active: false }); (r.slots.len() - 1).to_u32() }
+    let generation = next_generation(r.slots[slot.to_u64()].generation)
+    r.slots[slot.to_u64()] = Slot { fd, generation, active: true }
+    r.pending += 1
+    .Some(Ticket { slot, generation })
+}
+
+priv fn live(r: Reactor, ticket: Ticket) -> bool {
+    let index = ticket.slot.to_u64()
+    index < r.slots.len() && r.slots[index].active && r.slots[index].generation == ticket.generation
+}
+
+/// Register a nonblocking socket for one readiness event or deadline. A full
+/// scheduler returns None. Reuse an fd only after its previous ticket completes.
+pub fn Reactor.watch(mut r: Reactor, fd: i32, interest: std.sys.Interest,
+    deadline_ns: Option<u64>) -> Option<Ticket> needs { std.sys.Poll } fails { std.sys.IoError } {
+    if fd < 0 || interest.is_empty() { return .None }
+    for slot in r.slots { if slot.active && slot.fd == fd { return .None } }
+    let .Some(ticket) = allocate(mut r, fd) else { return .None }
+    let result = try std.sys.Poll.register(mut r.poll, fd, std.sys.Token { raw: raw(ticket) }, interest)
+    if result is .Err(err) { let _ = r.cancel(ticket)?; fail err }
+    r.timers.set(ticket.slot.to_u64(), deadline_ns)
+    .Some(ticket)
+}
+
+/// Suspend on a timer without a socket.
+pub fn Reactor.sleep_until(mut r: Reactor, deadline_ns: u64) -> Option<Ticket> {
+    let .Some(ticket) = allocate(mut r, -1) else { return .None }
+    r.timers.set(ticket.slot.to_u64(), .Some(deadline_ns))
+    .Some(ticket)
+}
+
+/// Cancels a pending operation. Stale and already delivered tickets do nothing.
+pub fn Reactor.cancel(mut r: Reactor, ticket: Ticket) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    if !live(r, ticket) { return false }
+    let slot = ticket.slot.to_u64()
+    if r.slots[slot].fd >= 0 { std.sys.Poll.deregister(mut r.poll, r.slots[slot].fd)? }
+    r.timers.set(slot, .None)
+    r.slots[slot].active = false
+    r.free.push(ticket.slot)
+    r.pending -= 1
+    true
+}
+
+/// Complete ready tickets and expired deadlines. The caller resumes its own
+/// request states from the returned tickets. Events for a cancelled generation
+/// are ignored. A readiness event wins when its deadline is in the same batch.
+pub fn Reactor.poll_once(mut r: Reactor, mut out: Vec<Event>, timeout_ns: Option<u64>) -> u64
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    out.clear()
+    let _ = std.sys.Poll.wait_timers(mut r.poll, mut r.timers, mut r.events, timeout_ns)?
+    for event in r.events {
+        if event.token == std.sys.WAKE_TOKEN { continue }
+        let .Some(slot) = event.token.timer_slot() else {
+            let ticket = from_raw(event.token.raw)
+            if !live(r, ticket) { continue }
+            out.push(Event { ticket, kind: .Ready, readable: event.readable,
+                writable: event.writable, hangup: event.hangup, failed: event.error })
+            let _ = r.cancel(ticket)?
+            continue
+        }
+        if slot >= r.slots.len() || !r.timers.take_fired(slot) { continue }
+        let ticket = Ticket { slot: slot.to_u32(), generation: r.slots[slot].generation }
+        if !live(r,ticket) { continue }
+        out.push(Event { ticket, kind: .TimedOut, readable: false, writable: false,
+            hangup: false, failed: false })
+        let _ = r.cancel(ticket)?
+    }
+    out.len()
+}
+
+/// Release poller resources. Caller-owned sockets remain open.
+pub fn Reactor.close(mut r: Reactor) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.close(mut r.poll)?
+}

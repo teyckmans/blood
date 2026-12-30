@@ -18,6 +18,7 @@ Pure-Blood RESP2/RESP3 bounded incremental codec and Redis client (`namespace re
 - `commands.blood` — typed Redis command methods on `Client`: `cmd`, `cmd_raw`, `cmd_strs`, `ping`, `ping_msg`, `echo`, `select`, `dbsize`, `flushdb`, `get`, `get_str`, `get_i64`, `get_f64`, `set`, `set_bytes`, `set_ex`, `set_nx`, `set_with` (`SetOptions`), `mget`, `mget_str`, `mset`, `append`, `getdel`, `incr`, `incr_by`, `incr_by_float`, `decr`, `decr_by`, `del`, `del_many`, `exists`, `expire`, `pexpire`, `ttl`, `pttl`, `persist`, `key_type`, `scan` (`ScanResult`), `hget`, `hget_str`, `hset`, `hdel`, `hlen`, `hgetall`, `hincrby`, `lpush`, `rpush`, `lpop`, `rpop`, `llen`, `lrange`, `sadd`, `srem`, `sismember`, `scard`, `smembers`, `zadd`, `zscore`, `zcard`, `zrange_with_scores` (`ScoredMember`), `publish`, `subscribe`, `unsubscribe`, `multi`, `exec`, `discard_tx`, `watch`, `unwatch`, and `eval`.
 - `pubsub.blood` - shared wire framing for Pub/Sub subscription commands and `PING` barriers.
 - `pipeline.blood` — linear `Pipeline` that pre-encodes commands directly into a contiguous wire buffer (`std.bytes.Bytes`) as methods are called, executed via `Client.exec_pipeline` (`Vec<Result<Value, ServerError>>`), `Client.exec_pipeline_tape` (zero per-reply allocations into a reusable `RespTape`), or `Client.exec_pipeline_ok`.
+- `get_stream.blood` — linear `GetStream` for one nonblocking RESP2 GET per authenticated plain TCP socket. An external poller supplies readiness and deadlines, allowing a bounded pool of connections to serve many pending callers without one OS thread per socket.
 
 ## Protocol & Safety Invariants
 
@@ -45,4 +46,5 @@ let replies = client.exec_pipeline(move pipe)?
 
 - Single-connection client; connection pooling (`pkg/pool`), Sentinel discovery, and automatic Cluster `MOVED`/`ASK` slot routing are not yet built in (`ServerError.kind()` exposes parsed `Moved`/`Ask` slot and address for caller-side routing).
 - `Client` is a synchronous blocking client (no multiplexed concurrent callers on one connection); use one `Client` per task or a pool.
+- `GetStream` accepts authenticated plain RESP2 connections only. One GET can be in flight per socket. Callers must bound the pool and queue, arrange poll registration, enforce deadlines with `timeout`, close after cancellation or ambiguous wire errors, and rebuild failed streams. Nonblocking TLS and concurrent operations on one socket are future work.
 - TLS 1.3 relies on `pkg/tls` / `pkg/tls/io` (unaudited; supports TLS 1.3 only, no TLS 1.2 or client-cert mTLS yet).

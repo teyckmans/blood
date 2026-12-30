@@ -79,6 +79,33 @@ pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
     transport_close(move transport, closed)
 }
 
+/// Transfers an idle authenticated RESP2 plain socket to a nonblocking driver.
+/// Any unread reply or unsupported transport is closed before failure.
+pub fn Client.into_plain_fd(move c: Client) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll } fails { Error }
+{
+    let Client {
+        transport, tx: _, rx, rx_pos, decoder: _, tape: _, pushes,
+        push_bytes: _, max_queued_pushes: _, queued_push_bytes: _, dropped_pushes: _,
+        protocol, server_version: _, client_id: _, read_timeout_ms: _,
+        write_timeout_ms: _, max_pipeline_rx_bytes: _, closed,
+    } = move c
+    let ready = !closed && protocol is .Resp2 && rx_pos == rx.len() && pushes.is_empty()
+    match move transport {
+        .Plain(tcp) => {
+            if !ready {
+                tcp.close()
+                fail Error.Config("plain RESP2 idle connection required")
+            }
+            tcp_into_fd(move tcp)
+        }
+        .Tls(tls_t) => {
+            tls_close(move tls_t, true)
+            fail Error.Unsupported("TLS transfer to the nonblocking driver")
+        }
+    }
+}
+
 @derive(Copy)
 priv enum ValueMeasureKind {
     Array,

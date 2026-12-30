@@ -1,0 +1,121 @@
+/// Deterministic nonblocking GET transfer, fragmentation and cancellation.
+namespace redis
+
+priv fn get_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cfd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let sfd = try { std.sys.Net.accept(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move cfd)
+            fail err
+        }
+    }
+    (cfd, sfd)
+}
+
+priv fn get_send(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let ok: Result<(), std.sys.IoError> = try std.sys.Net.send(fd, data)
+    assert ok is .Ok(())
+}
+
+test "GetStream keeps the ticket across a fragmented RESP2 GET" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = get_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let stream = GetStream.from_client(Client.connect_with_fd(Config { protocol: .Resp2 }, move cfd)?)?
+        defer stream.close()
+        assert stream.interest() is .Idle
+        stream.start(17, "floor", 1000)?
+        assert stream.interest() is .Writable
+        assert stream.on_writable()?
+        assert stream.interest() is .Readable
+        get_send(sfd, "$3\r\n1")
+        assert stream.on_readable() is .None
+        get_send(sfd, "15\r\n")
+        let .Some(reply) = stream.on_readable() else { assert false; return }
+        assert reply.ticket == 17
+        assert reply.result is .Ok(.Some("115"))
+        assert stream.interest() is .Idle
+        stream.start(18, "floor", 2000)?
+        assert stream.on_writable()?
+        get_send(sfd, "$-1\r\n")
+        let .Some(miss) = stream.on_readable() else { assert false; return }
+        assert miss.ticket == 18 && miss.result is .Ok(.None)
+    }
+}
+
+test "GetStream deadline and cancellation close ambiguous requests" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = get_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let stream = GetStream.from_client(Client.connect_with_fd(Config { protocol: .Resp2 }, move cfd)?)?
+        defer stream.close()
+        stream.start(23, "floor", 1000)?
+        assert stream.timeout(999) is .None
+        let .Some(expired) = stream.timeout(1000) else { assert false; return }
+        assert expired.ticket == 23 && expired.result is .Err(Error.Timeout(_))
+        assert stream.interest() is .Closed
+        let attempted = try stream.start(24, "floor", 2000)
+        assert attempted is .Err(Error.Closed)
+    }
+}
+
+test "GetStream rejects trailing RESP frames without reuse" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = get_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let stream = GetStream.from_client(Client.connect_with_fd(Config { protocol: .Resp2 }, move cfd)?)?
+        defer stream.close()
+        stream.start(31, "floor", 1000)?
+        assert stream.on_writable()?
+        get_send(sfd, "$3\r\n115\r\n$3\r\n116\r\n")
+        let .Some(extra) = stream.on_readable() else { assert false; return }
+        assert extra.ticket == 31 && extra.result is .Err(Error.Protocol(.InvalidLength))
+        assert stream.interest() is .Closed
+    }
+}
+
+test "GetStream survives short writes and short reads" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = get_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        let stream = GetStream.from_client(Client.connect_with_fd(Config { protocol: .Resp2 }, move cfd)?)?
+        defer stream.close()
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true })
+        stream.start(41, "floor", 1000)?
+        let writes: u64 = 0
+        while stream.interest() is .Writable && writes < 100 {
+            let _ = stream.on_writable()?
+            writes += 1
+        }
+        assert stream.interest() is .Readable && writes > 0
+        get_send(sfd, "$3\r\n115\r\n")
+        let completion: Option<GetCompletion> = .None
+        let reads: u64 = 0
+        while completion.is_none() && reads < 100 {
+            completion = stream.on_readable()
+            reads += 1
+        }
+        let .Some(reply) = move completion else { assert false; return }
+        assert reply.ticket == 41 && reply.result is .Ok(.Some("115"))
+    }
+}
+
+test "GetStream accepts a completed authenticated RESP2 handshake" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (cfd, sfd) = get_pair()?
+        defer std.sys.Net.close_quiet(move sfd)
+        get_send(sfd, "+OK\r\n")
+        let config = Config { protocol: .Resp2, password: "fixture" }
+        let client = Client.connect_with_fd(config, move cfd)?
+        let stream = GetStream.from_client(move client)?
+        defer stream.close()
+        stream.start(51, "floor", 1000)?
+        assert stream.on_writable()?
+        get_send(sfd, "$3\r\n115\r\n")
+        let .Some(reply) = stream.on_readable() else { assert false; return }
+        assert reply.ticket == 51 && reply.result is .Ok(.Some("115"))
+    }
+}

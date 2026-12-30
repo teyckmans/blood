@@ -1,0 +1,9 @@
+# io_tasks
+
+A bounded, single-thread event scheduler for explicit request state machines. `Reactor` owns one `std.sys.Poll` queue and `std.sys.TimerHeap`. Each `watch` registers one readiness interest and optional absolute deadline. `sleep_until` registers a timer alone. A delivered event frees the ticket. Callers hold the request and socket state, then resume it using the ticket in `poll_once` output. Register the next interest after handling a partial I/O step. `Reactor.waker()` provides a cross-thread submission wakeup. Releasing the waker and closing the reactor do not close caller-owned sockets.
+
+Tickets carry a slot and generation. A cancelled or completed ticket cannot wake a later request that reuses its slot. A readiness result takes precedence over a simultaneous deadline. The caller must cancel a ticket before closing its descriptor and must use nonblocking I/O. `watch` rejects a duplicate live fd or a full queue with `None`. The reactor has no knowledge of the protocol and does not retry I/O.
+
+This mechanism is explicit. It does not suspend native Blood call stacks or make synchronous client methods cheap under high concurrency. `PoolTasks` lends a runnable token when waiting, but the waiting task still holds an OS carrier thread. `io_tasks` instead keeps the pending operation as caller-owned state and resumes it from an event on one poller thread. A producer may submit through a bounded channel and call the reactor's waker. Use a generation in any higher-level request identifier too so a reset stream cannot receive an old completion.
+
+Use the existing `std.sys.Poll.Test` with `std.sys.Clock.Live` for deterministic readiness and deadline tests. The package's tests cover 64 pending watches, cancellation, slot reuse, timeout, wakeup, and duplicate event suppression.

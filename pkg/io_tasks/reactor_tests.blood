@@ -1,0 +1,67 @@
+namespace io_tasks
+
+test "one poller completes many tickets once and ignores reused slot generations" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Live } {
+        let reactor = Reactor.open(64)?
+        defer reactor.close()?
+        let tickets: Vec<Ticket> = []
+        for i in 0..64 {
+            let .Some(ticket) = reactor.watch((i+10).to_i32(), std.sys.Interest.of(.Readable), .None)? else { assert false; return }
+            tickets.push(ticket)
+        }
+        assert reactor.pending() == 64
+        assert reactor.watch(100, std.sys.Interest.of(.Readable), .None)?.is_none()
+        for i in 0..64 { std.sys.test_poll_ready(mut reactor.poll,(i+10).to_i32(),std.sys.ReadySet.of(.Readable))? }
+        let ready: Vec<Event> = []
+        assert reactor.poll_once(mut ready,.Some(0))? == 64
+        assert reactor.pending() == 0
+        for i in 0..64 {
+            assert ready[i].kind is .Ready && ready[i].readable && ready[i].ticket == tickets[i]
+            assert !reactor.cancel(tickets[i])?
+        }
+        let .Some(reused) = reactor.watch(10,std.sys.Interest.of(.Writable),.None)? else { assert false; return }
+        assert reused.slot == tickets[63].slot && reused.generation != tickets[63].generation
+        assert !reactor.cancel(tickets[63])?
+        std.sys.test_poll_ready(mut reactor.poll,10,std.sys.ReadySet.of(.Writable))?
+        assert reactor.poll_once(mut ready,.Some(0))? == 1
+        assert ready[0].ticket == reused && ready[0].writable
+    }
+}
+
+test "timer and cancellation do not resume stale operations" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Live } {
+        let reactor = Reactor.open(2)?
+        defer reactor.close()?
+        let .Some(timer) = reactor.sleep_until(0) else { assert false; return }
+        let .Some(watcher) = reactor.watch(41,std.sys.Interest.of(.Readable),.Some(0))? else { assert false; return }
+        assert reactor.sleep_until(0).is_none()
+        assert reactor.cancel(watcher)?
+        let ready: Vec<Event> = []
+        assert reactor.poll_once(mut ready,.Some(0))? == 1
+        assert ready[0].ticket == timer && ready[0].kind is .TimedOut
+        assert !reactor.cancel(timer)?
+        assert reactor.pending() == 0
+        let .Some(later) = reactor.watch(41,std.sys.Interest.of(.Readable),.Some(0))? else { assert false; return }
+        assert later.generation != watcher.generation
+        assert reactor.poll_once(mut ready,.Some(0))? == 1
+        assert ready[0].ticket == later && ready[0].kind is .TimedOut
+    }
+}
+
+test "wake drains submissions and readiness wins over a simultaneous deadline" {
+    provide { std.sys.Poll.Test, std.sys.Clock.Live } {
+        let reactor = Reactor.open(2)?
+        defer reactor.close()?
+        let wake = reactor.waker()?
+        defer wake.release()
+        let ready: Vec<Event> = []
+        wake.wake()
+        assert reactor.poll_once(mut ready,.None)? == 0
+        let .Some(ticket) = reactor.watch(51,std.sys.Interest.of(.Readable),.Some(0))? else { assert false; return }
+        std.sys.test_poll_ready(mut reactor.poll,51,std.sys.ReadySet.of(.Readable))?
+        assert reactor.poll_once(mut ready,.Some(0))? == 1
+        assert ready[0].ticket == ticket && ready[0].kind is .Ready
+        assert reactor.pending() == 0
+        assert reactor.poll_once(mut ready,.Some(0))? == 0
+    }
+}
