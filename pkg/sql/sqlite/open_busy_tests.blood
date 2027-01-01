@@ -280,6 +280,7 @@ priv fn probe_writer_until_err(
                 DEFAULT_STMT_CACHE_CAP,
                 false,
                 .None,
+                .Normal,
             )
             match move attempt {
                 .Ok((c, _)) => {

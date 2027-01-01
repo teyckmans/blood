@@ -56,6 +56,7 @@ priv struct Pool {
     priv in_memory: bool,
     priv trusted: bool,
     priv scratch: Option<str>,
+    priv synchronous: SyncMode,
     priv busy_ms: u64,
     priv busy_ns: u64,
     priv stmt_cache_cap: u64,
@@ -157,6 +158,7 @@ priv fn open_and_configure_writer_once(
     cache_cap: u64,
     trusted: bool,
     scratch: Option<str>,
+    synchronous: SyncMode,
 ) -> (Conn, bool) needs { std.sys.Fs } fails { sql.Error } {
     let db = try {
         match scratch {
@@ -172,7 +174,13 @@ priv fn open_and_configure_writer_once(
     // Busy failures.
     db.set_busy_timeout(open_remaining_timeout(deadline))
     let is_wal = try_enable_wal(mut db)?
-    for pragma in ["PRAGMA synchronous = NORMAL", "PRAGMA foreign_keys = ON"] {
+    let sync_pragma = match synchronous {
+        .Off => "PRAGMA synchronous = OFF",
+        .Normal => "PRAGMA synchronous = NORMAL",
+        .Full => "PRAGMA synchronous = FULL",
+        .Extra => "PRAGMA synchronous = EXTRA",
+    }
+    for pragma in [sync_pragma, "PRAGMA foreign_keys = ON"] {
         db.set_busy_timeout(open_remaining_timeout(deadline))
         try {
             let _ = db.exec(pragma)?
@@ -191,6 +199,7 @@ priv fn open_and_configure_writer_until(
     cache_cap: u64,
     trusted: bool,
     scratch: Option<str>,
+    synchronous: SyncMode,
 ) -> (Conn, bool) needs { std.sys.Fs } fails { sql.Error } {
     let wait = OPEN_WAIT_MIN_NS
     loop {
@@ -201,6 +210,7 @@ priv fn open_and_configure_writer_until(
             cache_cap,
             trusted,
             scratch,
+            synchronous,
         )
         match move attempt {
             .Ok((conn, is_wal)) => return (move conn, is_wal),
@@ -333,7 +343,8 @@ priv fn populate_readers(
     (move ch, count)
 }
 
-priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u64, trusted: bool, scratch: Option<str>) -> Pool needs { std.sys.Fs } fails { sql.Error } {
+priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u64, trusted: bool,
+                             scratch: Option<str>, synchronous: SyncMode) -> Pool needs { std.sys.Fs } fails { sql.Error } {
     let deadline = open_deadline_ns(busy_ms)
     let (writer_conn, is_wal) = open_and_configure_writer_until(
         path,
@@ -342,6 +353,7 @@ priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u
         cache_cap,
         trusted,
         scratch,
+        synchronous,
     )?
     let writer = std.sync.Mutex.new<WriterState>(WriterState.new(move writer_conn))
     let (reader_ch, reader_count) = if readers > 0u64 && is_wal && supports_wal_readers() {
@@ -354,6 +366,7 @@ priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u
         in_memory: false,
         trusted,
         scratch: scratch.clone(),
+        synchronous,
         busy_ms,
         busy_ns: ms_to_ns_sat(busy_ms),
         stmt_cache_cap: cache_cap,
@@ -368,7 +381,7 @@ priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u
 }
 
 priv fn pool_open(path: str, readers: u64, busy_ms: u64) -> Pool needs { std.sys.Fs } fails { sql.Error } {
-    pool_open_with_cache(path, readers, busy_ms, DEFAULT_STMT_CACHE_CAP, false, .None)?
+    pool_open_with_cache(path, readers, busy_ms, DEFAULT_STMT_CACHE_CAP, false, .None, .Normal)?
 }
 
 priv fn pool_open_memory_with_cache(busy_ms: u64, cache_cap: u64) -> Pool needs { std.sys.Fs } fails { sql.Error } {
@@ -386,6 +399,7 @@ priv fn pool_open_memory_with_cache(busy_ms: u64, cache_cap: u64) -> Pool needs 
         in_memory: true,
         trusted: false,
         scratch: .None,
+        synchronous: .Normal,
         busy_ms,
         busy_ns: ms_to_ns_sat(busy_ms),
         stmt_cache_cap: cache_cap,
@@ -857,6 +871,7 @@ priv fn replace_or_poison_writer(pool: Pool) needs { std.sys.Fs } {
         pool.stmt_cache_cap,
         pool.trusted,
         pool.scratch,
+        pool.synchronous,
     )
     match move reopened {
         .Ok((fresh, _)) => return_writer(pool, move fresh),

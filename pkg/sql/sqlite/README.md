@@ -4,11 +4,27 @@ SQLite adapter implementing `sql.Db` over `pkg/bsqlite` (`namespace sql.sqlite`)
 
 ## Layers
 
-- `Open(path: str, options: OpenOptions)` — file-backed database with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA foreign_keys = ON`. Pass trailing labeled arguments (`readers: 4`, `busy_ms: 2_000`, `stmt_cache: .Off`, `trusted: true`, `scratch: .Some(dir)`) or `.{}` for defaults (`readers = 0`, `busy_ms = 5000`, `stmt_cache = .Lru { cap: 64 }`, `trusted = false`, `scratch = .None`). `trusted: true` is strictly opt-in for caller-vouched local databases (skips the full-DB B-tree/freelist admission walk and enables trusted-gated secondary-index fast paths; never use on untrusted files). `scratch: .Some(dir)` passes a temporary spill directory directly to `open_writer` / `open_writer_trusted` without creating missing parent directories (`""` selects the DB parent; embedded NUL fails `sql.Error.Usage`). When `readers > 0`, opens read-only WAL reader connections, falling back to the writer outside Linux/macOS, when WAL mode is unavailable, or when the file cannot yet be opened as a reader.
+- `Open(path: str, options: OpenOptions)` — file-backed database with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL` by default, and `PRAGMA foreign_keys = ON`. Pass trailing labeled arguments (`readers: 4`, `busy_ms: 2_000`, `stmt_cache: .Off`, `trusted: true`, `scratch: .Some(dir)`) or `.{}` for defaults (`readers = 0`, `busy_ms = 5000`, `stmt_cache = .Lru { cap: 64 }`, `trusted = false`, `scratch = .None`). `trusted: true` is strictly opt-in for caller-vouched local databases (skips the full-DB B-tree/freelist admission walk and enables trusted-gated secondary-index fast paths; never use on untrusted files). `scratch: .Some(dir)` passes a temporary spill directory directly to `open_writer` / `open_writer_trusted` without creating missing parent directories (`""` selects the DB parent; embedded NUL fails `sql.Error.Usage`). When `readers > 0`, opens read-only WAL reader connections, falling back to the writer outside Linux/macOS, when WAL mode is unavailable, or when the file cannot yet be opened as a reader.
 - `Memory` — fresh isolated in-memory writer with `PRAGMA foreign_keys = ON`, `busy_ms = 5000`, and default statement caching (requires `std.sys.Clock`; no `std.sys.Fs` required).
 - `MemoryWith(options: MemoryOptions)` — like `Memory` with optional `busy_ms`, `stmt_cache`, and initial `migrations` applied via `sql.migrate` before entering the scope (requires `std.sys.Clock`; no `std.sys.Fs` required).
 
 Every layer provides both `sql.Db` and the SQLite-specific peer service `Sqlite` (`pragma_i64`, `pragma_str`, `pragma_exec`, `last_insert_rowid`, `changes`, `wal_checkpoint`, `wal_checkpoint_mode`), maintains a bounded per-connection LRU prepared-statement cache (configurable via `sql.StmtCache`, default `DEFAULT_STMT_CACHE_CAP = 64`, keyed by `(stmt_id, sql)`, bypassed on `stmt_id == 0` or `StmtCache.Off`; `Lru { cap: 0 }` fails with `sql.Error.Usage`), and drains/closes all cached statements and open connections on `provide` exit (rolling back any uncommitted active transaction best-effort).
+
+## Writer durability
+
+Use `sql.sqlite.Open(path, synchronous: .Full)` to flush the WAL on each commit.
+The pool applies the configured mode at open and on writer replacement. A later
+`Sqlite.pragma_exec` changes the current connection only. Use
+`Sqlite.pragma_i64("synchronous")` to check the writer's setting.
+
+| `SyncMode` | Readback | WAL behavior |
+|---|---:|---|
+| `.Normal` (default) | 1 | Defers the flush to checkpoint. Power loss can discard recent commits. |
+| `.Full` | 2 | Flushes each commit. |
+| `.Extra` | 3 | Same commit flush as Full in WAL mode. |
+| `.Off` | 0 | Skips the commit flush. In rollback journal mode it also skips journal syncs. |
+
+Use weaker settings only for data you can afford to lose. In-memory layers have no file sync setting.
 
 ## Usage
 
