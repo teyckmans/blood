@@ -127,6 +127,41 @@ priv fn open_rw_in(path: str, trusted: bool, key: std.crypto.SipKey) -> Database
     open_writer_in(path, scratch, trusted, key)?
 }
 
+/// File-backed writer durability. In WAL mode Full and Extra flush on commit.
+/// Normal and Off defer that flush to checkpoint, so recent commits can be
+/// lost on power failure. In rollback mode Off also skips journal syncs.
+@derive(Copy, Eq, Show)
+pub enum SyncMode { Off, Normal, Full, Extra }
+
+/// File-backed writer options for `Database.open_rw_with`.
+pub struct WriterOptions {
+    /// Explicit connection setting, including after switching to WAL.
+    pub synchronous: SyncMode,
+    /// Supplying a scratch directory selects the open_writer path.
+    pub scratch: Option<str> = .None,
+    /// Skip full admission only for caller-vouched local files.
+    pub trusted: bool = false,
+    /// Use a random SipKey for untrusted data. Defaults to the open_rw key.
+    pub key: Option<std.crypto.SipKey> = .None,
+}
+
+/// Open a writer with explicit durability before running any SQL. This does
+/// not change journal mode. Omit scratch for open_rw parent creation.
+pub fn Database.open_rw_with(path: str, options: WriterOptions) -> Database needs { std.sys.Fs } fails { Error } {
+    let key = match options.key { .Some(k) => k, .None => default_hash_key() }
+    let db = match options.scratch {
+        .None => open_rw_in(path, options.trusted, key)?,
+        .Some(dir) => open_writer_in(path, dir, options.trusted, key)?,
+    }
+    db.session.settings.sync = match options.synchronous {
+        .Off => .Off,
+        .Normal => .Normal,
+        .Full => .Full,
+        .Extra => .Extra,
+    }
+    db
+}
+
 /// Same as `Database.open_rw`, supplying a per-connection `SipKey` `key` for
 /// keyed query hash tables.
 pub fn Database.open_rw_with_key(path: str, key: std.crypto.SipKey) -> Database needs { std.sys.Fs } fails { Error } {

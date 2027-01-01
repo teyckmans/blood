@@ -17,7 +17,7 @@ test "file-backed Open sets the writer sync mode and keeps Normal as the default
 
 test "all sync modes survive poisoned writer replacement" {
     provide { std.sys.Clock.Fixed, std.sys.MemFs } {
-        let modes: Vec<SyncMode> = [.Off, .Normal, .Full, .Extra]
+        let modes: Vec<bsqlite.SyncMode> = [.Off, .Normal, .Full, .Extra]
         for i in 0u64..modes.len() {
             let pool = pool_open_options("/replace.db", OpenOptions { synchronous: modes[i] })?
             defer pool_close(move pool)

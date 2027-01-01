@@ -28,12 +28,6 @@ priv fn mem_pool_close(move p: Pool) {
     provide { std.sys.Fs.Empty } { pool_close(move p) }
 }
 
-/// File-backed writer durability. In WAL mode Full and Extra flush on commit.
-/// Normal and Off defer that flush to checkpoint, so recent commits can be
-/// lost on power failure. In rollback mode Off also skips journal syncs.
-@derive(Copy, Eq, Show)
-pub enum SyncMode { Off, Normal, Full, Extra }
-
 /// Configuration options for `Open`.
 /// Pass fields as trailing labeled arguments (`sql.sqlite.Open(path, readers: 4, busy_ms: 2_000)`,
 /// `trusted: true`, `scratch: .Some(dir)`), omit any field for its default, or pass `.{}` for all
@@ -66,7 +60,7 @@ pub struct OpenOptions {
     /// poisoned-writer replacement.
     pub scratch: Option<str> = .None,
     /// Applied when opening the writer and whenever the pool replaces it.
-    pub synchronous: SyncMode = .Normal,
+    pub synchronous: bsqlite.SyncMode = .Normal,
 }
 
 /// Configuration options for `MemoryWith`.

@@ -56,7 +56,7 @@ priv struct Pool {
     priv in_memory: bool,
     priv trusted: bool,
     priv scratch: Option<str>,
-    priv synchronous: SyncMode,
+    priv synchronous: bsqlite.SyncMode,
     priv busy_ms: u64,
     priv busy_ns: u64,
     priv stmt_cache_cap: u64,
@@ -158,13 +158,10 @@ priv fn open_and_configure_writer_once(
     cache_cap: u64,
     trusted: bool,
     scratch: Option<str>,
-    synchronous: SyncMode,
+    synchronous: bsqlite.SyncMode,
 ) -> (Conn, bool) needs { std.sys.Fs } fails { sql.Error } {
     let db = try {
-        match scratch {
-            .None => if trusted { bsqlite.Database.open_rw_trusted(path)? } else { bsqlite.Database.open_rw(path)? },
-            .Some(dir) => if trusted { bsqlite.Database.open_writer_trusted(path, dir)? } else { bsqlite.Database.open_writer(path, dir)? },
-        }
+        bsqlite.Database.open_rw_with(path, bsqlite.WriterOptions { synchronous, scratch: scratch.clone(), trusted })?
     } catch {
         e => fail map_bs_error(e),
     }
@@ -174,19 +171,11 @@ priv fn open_and_configure_writer_once(
     // Busy failures.
     db.set_busy_timeout(open_remaining_timeout(deadline))
     let is_wal = try_enable_wal(mut db)?
-    let sync_pragma = match synchronous {
-        .Off => "PRAGMA synchronous = OFF",
-        .Normal => "PRAGMA synchronous = NORMAL",
-        .Full => "PRAGMA synchronous = FULL",
-        .Extra => "PRAGMA synchronous = EXTRA",
-    }
-    for pragma in [sync_pragma, "PRAGMA foreign_keys = ON"] {
-        db.set_busy_timeout(open_remaining_timeout(deadline))
-        try {
-            let _ = db.exec(pragma)?
-        } catch {
-            e => fail map_bs_error_for(db, e),
-        }
+    db.set_busy_timeout(open_remaining_timeout(deadline))
+    try {
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+    } catch {
+        e => fail map_bs_error_for(db, e),
     }
     db.set_busy_timeout(std.time.millis(clamp_busy_i64(busy_ms)))
     (conn_new(move db, cache_cap), is_wal)
@@ -199,7 +188,7 @@ priv fn open_and_configure_writer_until(
     cache_cap: u64,
     trusted: bool,
     scratch: Option<str>,
-    synchronous: SyncMode,
+    synchronous: bsqlite.SyncMode,
 ) -> (Conn, bool) needs { std.sys.Fs } fails { sql.Error } {
     let wait = OPEN_WAIT_MIN_NS
     loop {
@@ -344,7 +333,7 @@ priv fn populate_readers(
 }
 
 priv fn pool_open_with_cache(path: str, readers: u64, busy_ms: u64, cache_cap: u64, trusted: bool,
-                             scratch: Option<str>, synchronous: SyncMode) -> Pool needs { std.sys.Fs } fails { sql.Error } {
+                             scratch: Option<str>, synchronous: bsqlite.SyncMode) -> Pool needs { std.sys.Fs } fails { sql.Error } {
     let deadline = open_deadline_ns(busy_ms)
     let (writer_conn, is_wal) = open_and_configure_writer_until(
         path,

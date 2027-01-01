@@ -17,7 +17,7 @@ The pool applies the configured mode at open and on writer replacement. A later
 `Sqlite.pragma_exec` changes the current connection only. Use
 `Sqlite.pragma_i64("synchronous")` to check the writer's setting.
 
-| `SyncMode` | Readback | WAL behavior |
+| `bsqlite.SyncMode` | Readback | WAL behavior |
 |---|---:|---|
 | `.Normal` (default) | 1 | Defers the flush to checkpoint. Power loss can discard recent commits. |
 | `.Full` | 2 | Flushes each commit. |

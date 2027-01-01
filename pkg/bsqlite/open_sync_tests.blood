@@ -1,0 +1,15 @@
+namespace bsqlite
+
+test "open_rw_with applies explicit durability before SQL and through WAL promotion" {
+    provide { std.sys.MemFs } {
+        let modes: Vec<SyncMode> = [.Off, .Normal, .Full, .Extra]
+        let expected: Vec<SyncPolicy> = [.Off, .Normal, .Full, .Extra]
+        for i in 0u64..modes.len() {
+            let db = Database.open_rw_with("/new/explicit.db", synchronous: modes[i])?
+            defer Database.close(move db)
+            assert db.session.settings.sync == expected[i]
+            let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS t(k TEXT PRIMARY KEY)")?
+            assert db.session.settings.sync == expected[i]
+        }
+    }
+}

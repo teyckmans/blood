@@ -24,6 +24,21 @@ let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(42)]
 let rows: bsqlite.RowSet = db.query_params("SELECT id, name FROM items WHERE id = ?", params.view_of())?
 ```
 
+For a file-backed writer, choose the sync mode before the first statement.
+
+```blood
+let db = bsqlite.Database.open_rw_with(path, synchronous: .Full)?
+defer bsqlite.Database.close(move db)
+```
+
+`bsqlite.SyncMode` accepts `.Off`, `.Normal`, `.Full` and `.Extra`. The setting belongs
+to the connection and survives a switch to WAL. In WAL mode Full and Extra flush on
+each commit. Normal and Off defer the flush until checkpoint and can lose recent
+commits on power failure. In rollback journal mode Off disables syncs entirely.
+The existing `open_rw` keeps its platform defaults. The new opener accepts the
+same optional scratch directory and trusted admission as the writer APIs.
+For untrusted files leave `trusted` false and supply `key: .Some(std.crypto.SipKey.random()?)`.
+
 **Set the clock before using SQL dates.** Until you do, it is stopped at 2026-12-15 16:00:00 UTC, so results repeat exactly. That affects `'now'`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` and columns that default to them. The clock stays at the time you set, so set it before each statement that needs the current time:
 
 ```blood
