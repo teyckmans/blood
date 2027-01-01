@@ -8,6 +8,21 @@
 
 </div>
 
+## Changes in this fork
+
+This fork tracks [anomalyco/blood](https://github.com/anomalyco/blood). Choose the branch or release below for the feature you need. The default `dev` branch tracks upstream and hosts the release workflow.
+
+| Area | What changed | Where to find it |
+| --- | --- | --- |
+| Test coverage | `blood test --coverage` measures native line and branch coverage and writes JSON, LCOV and HTML. | [Testing guide](https://github.com/teyckmans/blood/blob/tessera-native-coverage/docs/guide/testing.md) |
+| Mutation testing | `blood test --mutate` inverts conditional branches and reruns the tests that reached each branch. HTML and JSON reports distinguish survivors, crashes and timeouts. | [Native test runner](https://github.com/teyckmans/blood/tree/tessera-native-coverage/compiler/drive/test_run) |
+| Project test requirements | `blood.test.json` sets minimum line, branch and mutation scores plus a timeout per mutant. Full native test runs apply the settings by default. | [Project thresholds](https://github.com/teyckmans/blood/blob/tessera-native-coverage/docs/guide/testing.md#project-thresholds) |
+| Async I/O | `io_tasks.Reactor` schedules socket readiness and deadlines. Redis `GetStream` supports nonblocking GET on plain RESP2 connections. | [tesri-async-io](https://github.com/teyckmans/blood/tree/tesri-async-io/pkg/io_tasks) · [Redis](https://github.com/teyckmans/blood/tree/tesri-async-io/pkg/redis) |
+| SQLite durability | `bsqlite.Database.open_rw_with` and `sql.sqlite.Open` accept `synchronous: .Full`, `.Normal`, `.Extra` or `.Off`. The pool reapplies the setting when replacing a writer. | [codex/sqlite-sync-mode](https://github.com/teyckmans/blood/tree/codex/sqlite-sync-mode/pkg/sql/sqlite#writer-durability) |
+| Compiler distribution | Scheduled upstream sync and release builds publish Linux x86-64 and macOS arm64 compiler kits plus a Linux container image. | [Workflow](https://github.com/teyckmans/blood/blob/dev/.github/workflows/toolchain.yml) · [Releases](https://github.com/teyckmans/blood/releases) |
+
+The [native-v0.0.25 release](https://github.com/teyckmans/blood/releases/tag/native-v0.0.25) includes the testing changes. The async I/O and SQLite changes are on separate branches.
+
 <p align="center">
   <a href="README.md">English</a> |
   <a href="README.zh.md">简体中文</a> |
